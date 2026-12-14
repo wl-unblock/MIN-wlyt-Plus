@@ -3,7 +3,7 @@
 const test = require('node:test');
 const { afterEach } = require('node:test');
 const assert = require('node:assert/strict');
-const { StreamResolver, TIER } = require('../lib/stream-resolver');
+const { StreamResolver, TIER, normalizeInvidiousVideo } = require('../lib/stream-resolver');
 
 /**
  * 取得元ごとの応答時間モデル（index.js の履歴から実際のホップ数を数えて想定した値）。
@@ -383,4 +383,53 @@ test('親シグナルでレース全体を中断できる', async () => {
   setTimeout(() => controller.abort(), 50);
   const result = await pending;
   assert.equal(result, null, '中断時は勝者なしで返る');
+});
+
+test('Invidious は formatStreams が空でも adaptiveFormats から直接URLを取り出す', () => {
+  const normalized = normalizeInvidiousVideo({
+    videoId: 'dQw4w9WgXcQ',
+    title: 'mock',
+    author: 'Mock Channel',
+    viewCount: 123,
+    likeCount: 4,
+    formatStreams: [],
+    adaptiveFormats: [
+      { itag: '140', type: 'audio/mp4; codecs="mp4a.40.2"', url: 'https://googlevideo.example/audio', bitrate: '130000' },
+      { itag: '160', type: 'video/mp4; codecs="avc1.4D400C"', qualityLabel: '144p', url: 'https://googlevideo.example/144p' },
+      { itag: '134', type: 'video/mp4; codecs="avc1.4D401E"', qualityLabel: '360p', url: 'https://googlevideo.example/360p' },
+      { itag: '398', type: 'video/mp4; codecs="av01.0.04M.08"', qualityLabel: '720p', url: 'https://googlevideo.example/av1' },
+    ],
+  });
+
+  assert.equal(normalized.stream_url, 'https://googlevideo.example/360p', '互換性の高い mp4/h264 を優先');
+  assert.equal(normalized.audioUrl, 'https://googlevideo.example/audio');
+  assert.equal(normalized.separateAudio, true);
+  assert.equal(normalized.videoTitle, 'mock');
+});
+
+test('Invidious の muxed format があれば音声の別トラックを使わない', () => {
+  const normalized = normalizeInvidiousVideo({
+    videoId: 'dQw4w9WgXcQ',
+    formatStreams: [
+      { itag: '18', type: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"', qualityLabel: '360p', url: 'https://googlevideo.example/muxed' },
+    ],
+    adaptiveFormats: [
+      { itag: '140', type: 'audio/mp4', url: 'https://googlevideo.example/audio' },
+    ],
+  });
+
+  assert.equal(normalized.stream_url, 'https://googlevideo.example/muxed');
+  assert.equal(normalized.audioUrl, '');
+  assert.equal(normalized.separateAudio, false);
+});
+
+test('Invidious 取得元は安定インスタンスを 300ms ヘッジで使う', () => {
+  const resolver = new StreamResolver({ fetchImpl: async () => { throw new Error('unused'); } });
+  const providers = resolver.providers('dQw4w9WgXcQ', { baseUrl: BASE });
+  const invidious = providers.find((provider) => provider.name === 'invidious');
+
+  assert.ok(invidious, 'Invidious が取得元に登録されている');
+  assert.equal(invidious.url, 'https://yt.chocolatemoo53.com/api/v1/videos/dQw4w9WgXcQ');
+  assert.equal(invidious.tier, TIER.INVIDIOUS);
+  assert.equal(invidious.delay, 300);
 });

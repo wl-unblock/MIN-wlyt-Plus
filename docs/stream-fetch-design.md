@@ -4,10 +4,10 @@
 
 | ファイル | 役割 |
 |---|---|
-| `index.js` | ストリーム取得元の実体を関数化。`StreamResolver` へローカル取得元として渡す。ストリーム用 fetch はメタデータと同じプロキシプールを使用。検索(Wista)のみ直接 fetch を維持。 |
-| `lib/stream-resolver.js` | 取得元に `run`（同一プロセス関数）を追加。HTTP の取得元と同じティア／ヘッジ／中断／キャッシュのレースに載せる。 |
+| `index.js` | ストリーム取得元の実体を関数化。`StreamResolver` へローカル取得元として渡す。ストリーム用 fetch はメタデータと同じプロキシプールを使用。検索(Wista)のみ直接 fetch を維持。Invidious 取得元を追加。 |
+| `lib/stream-resolver.js` | 取得元に `run`（同一プロセス関数）を追加。HTTP の取得元と同じティア／ヘッジ／中断／キャッシュのレースに載せる。`normalizeInvidiousVideo()` で `adaptiveFormats` から直接 URL を抽出。 |
 | `lib/proxy-tunnel.js` | `http:` 取得元に `http.Agent` を選択。意図的な中断でプロキシを冷却しない。 |
-| `test/stream-resolver.test.js` | ローカル取得元・親シグナル中断の回帰テスト。 |
+| `test/stream-resolver.test.js` | ローカル取得元・親シグナル中断・Invidious 正規化の回帰テスト。 |
 | `test/proxy-tunnel.test.js` | 中断時の冷却抑止・`http:` 取得元の回帰テスト。 |
 | `test/stability.test.js` | 自己 HTTP がないこと、プロキシ配線の静的検証。 |
 
@@ -32,13 +32,20 @@
    - 検索（`wistaSearch`）は ban 下でも到達できるため、従来どおり直接 `fetch` を使う（`SEARCH_ONLY_BEGIN` ブロックは変更しない）。
    - レースで負けた取得元の中断（AbortError）はプロキシの故障として数えない。これにより、勝つたびに別プロキシが冷却されて使えるプロキシが枯れる問題を防ぐ。
 
-3. **既存の性質（維持）**
-   - ティア（PRIMARY / SECONDARY / EMBED）、600ms ヘッジ、Rapid の即時フォールバック、敗者の中断、single-flight、TTL キャッシュは変更しない。
+3. **Invidious 保険経路**
+   - 既定インスタンスは `https://yt.chocolatemoo53.com/`。
+   - 主系（Min-Tube API / sia-dl）が 300ms 以内に答えれば発射しない。主系が失敗した場合、`/api/v1/videos/:id` の `formatStreams` または `adaptiveFormats` から直接 `googlevideo.com` URL を取り出す。
+   - `formatStreams` が空で映像と音声が別トラックの場合、`separateAudio` と `audioUrl` を返し、クライアント側で `<video>` と音声を同期再生する。
+   - 実確認例（2026-12-15）: `dQw4w9WgXcQ` で `streamHost` / `audioHost` ともに `*.googlevideo.com` を取得。
+
+4. **既存の性質（維持）**
+   - ティア（PRIMARY / INVIDIOUS / SECONDARY / EMBED）、600ms ヘッジ、Rapid の即時フォールバック、敗者の中断、single-flight、TTL キャッシュは維持する。
    - `http:` の Min-Tube API 一覧は `http.Agent` を使う（`https.Agent` を渡すと node-fetch が即失敗していた）。
 
 ## 環境変数
 
-既存の `YT_META_PROXY` / `YT_META_PROXY_AUTO` / `YT_META_PROXY_SOURCES` / `YT_META_TLS_REJECT` をそのままストリームにも利用する。新規変数はなし。
+- 既存の `YT_META_PROXY` / `YT_META_PROXY_AUTO` / `YT_META_PROXY_SOURCES` / `YT_META_TLS_REJECT` をそのままストリームにも利用する。
+- `INVIDIOUS_API_BASE` で Invidious インスタンスを差し替えられる。既定値は `https://yt.chocolatemoo53.com/`。
 
 ## 検証
 
@@ -47,4 +54,4 @@ npm ci
 npm test
 ```
 
-`test/stability.test.js` が自己 HTTP の残存、`test/stream-resolver.test.js` がローカル取得元のレース参加、`test/proxy-tunnel.test.js` が中断時の冷却抑止を検証する。
+`test/stability.test.js` が自己 HTTP の残存と Invidious 配線、`test/stream-resolver.test.js` がローカル取得元のレース参加と Invidious 正規化、`test/proxy-tunnel.test.js` が中断時の冷却抑止を検証する。

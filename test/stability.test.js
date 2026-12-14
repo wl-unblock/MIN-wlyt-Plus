@@ -127,7 +127,7 @@ test('proxy handling stays opt-out and keeps the manual override', () => {
   assert.match(body, /YT_META_PROXY_AUTO/, '自動取得の停止スイッチがある');
   assert.match(body, /ProxyHarvester/, '自動取得が配線されている');
   assert.match(body, /manualProxies\.length \? manualProxies/, '手動指定が最優先');
-  assert.match(body, /new StreamResolver\(\{ fetchImpl: streamFetch/, 'ストリームもプロキシ付き fetch を使う');
+  assert.match(body, /new StreamResolver\([\s\S]{0,80}fetchImpl: streamFetch/, 'ストリームもプロキシ付き fetch を使う');
   assert.match(body, /pool: ytFetch\.pool/, 'メタデータとプロキシプールを共有');
   // 自動取得は既定の公開リストを持ち、起動をブロックしない
   const sources = read('lib/proxy-sources.js');
@@ -171,6 +171,17 @@ test('既存4方式を維持し、自己HTTPを排除して直列ホップと不
   assert.match(resolver, /fastFallback: true/, '起動済み Rapid の成功は遅い主系を待たず採用');
   assert.match(resolver, /controller\.abort\(\)/, 'レース敗者の上流リクエストを中断');
   assert.match(resolver, /this\.inflight = new Map\(\)/, '同一動画の同時要求を集約');
+});
+
+test('安定 Invidious インスタンスが直接URL取得元として配線されている', () => {
+  const resolver = read('lib/stream-resolver.js');
+  const root = read('index.js');
+
+  assert.match(root, /https:\/\/yt\.chocolatemoo53\.com/, '既定の Invidious インスタンスを持つ');
+  assert.match(root, /'invidious': fetchInvidiousData/, 'ローカル取得元として登録されている');
+  assert.match(root, /api\/v1\/videos\//, 'Invidious の動画 API を叩く');
+  assert.match(resolver, /normalizeInvidiousVideo/, 'adaptiveFormats を共通形式へ正規化する');
+  assert.match(resolver, /name: 'invidious'/, 'レースに Invidious 取得元が含まれる');
 });
 
 test('service worker only precaches valid app-shell paths', () => {

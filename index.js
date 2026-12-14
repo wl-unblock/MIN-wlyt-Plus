@@ -6,7 +6,7 @@ const fetch = require("node-fetch");
 const cookieParser = require("cookie-parser");
 const https = require("https");
 const fs = require('fs');
-const { StreamResolver } = require("./lib/stream-resolver");
+const { StreamResolver, normalizeInvidiousVideo } = require("./lib/stream-resolver");
 const { YtMetadata, textOf } = require("./lib/yt-innertube");
 const { buildSearchParams, filtersFromQuery } = require("./lib/search-filters");
 const { createProxiedFetch, proxiesFromEnv, parseProxyList } = require("./lib/proxy-tunnel");
@@ -30,6 +30,8 @@ app.set("view engine", "ejs");
 const API_HEALTH_CHECKER = process.env.MIN_TUBE_API_LIST
   || "https://raw.githubusercontent.com/Minotaur-ZAOU/test/refs/heads/main/min-tube-api.json";
 const TEMP_API_LIST = API_HEALTH_CHECKER;
+// ストリーム取得の保険として使う安定 Invidious インスタンス。
+const INVIDIOUS_API_BASE = (process.env.INVIDIOUS_API_BASE || "https://yt.chocolatemoo53.com").replace(/\/+$/, "");
 const RAPID_API_HOST = 'ytstream-download-youtube-videos.p.rapidapi.com';
 const videoCache = new Map();
 const userAgents = [
@@ -385,7 +387,12 @@ const streamFetch = createProxiedFetch({
   tunnelTimeout: 10000,
   rejectUnauthorized: process.env.YT_META_TLS_REJECT !== "0",
 });
-const streamResolver = new StreamResolver({ fetchImpl: streamFetch, timeout: 4000, deadline: 6000 });
+const streamResolver = new StreamResolver({
+  fetchImpl: streamFetch,
+  timeout: 4000,
+  deadline: 6000,
+  invidiousBase: INVIDIOUS_API_BASE,
+});
 
 // 取得元ごとの本体。HTTPルートと StreamResolver のローカル取得元の両方から使う。
 // signal は呼び出し側（レースの勝者決定 or クライアント切断）から渡す。
@@ -512,10 +519,27 @@ async function fetchAiFetchData(videoId, signal) {
   };
 }
 
+// Invidious /api/v1/videos から直接 googlevideo URL を引く保険経路。
+// formatStreams が空のインスタンスでも adaptiveFormats から URL を取り出せるように正規化する。
+async function fetchInvidiousData(videoId, signal) {
+  const url = `${INVIDIOUS_API_BASE}/api/v1/videos/${encodeURIComponent(videoId)}`;
+  const data = await fetchWithAbort(url, { ...(signal ? { signal } : {}) }, 3000, async (response) => {
+    if (!response.ok) throw new Error(`Invidious HTTP ${response.status}`);
+    return response.json();
+  }, streamFetch);
+  const normalized = normalizeInvidiousVideo(data);
+  if (normalized && !normalized.videoId) normalized.videoId = videoId;
+  if (!normalized || !isDirectStreamUrl(normalized.stream_url)) {
+    throw new Error('Invidious returned no direct stream URL');
+  }
+  return normalized;
+}
+
 const streamLocalHandlers = {
   'sia-dl': fetchSiaDlData,
   'rapid': fetchRapidData,
   'ai-fetch': fetchAiFetchData,
+  'invidious': fetchInvidiousData,
 };
 
 /**
@@ -1352,8 +1376,8 @@ const jsString = (value) =>
     .replace(/\u2028/g, "\\u2028")
     .replace(/\u2029/g, "\\u2029");
 
-const videoHtml = (url, videoId) =>
-  `<video id="mainPlayer" controls autoplay playsinline preload="auto" poster="https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg" style="width:100%; height:100%; position:relative; z-index:10; background:#000;"><source src="${escapeAttr(url)}" type="video/mp4"></video>`;
+const videoHtml = (url, videoId, audioUrl = "") =>
+  `<video id="mainPlayer" controls autoplay playsinline preload="auto"${audioUrl ? ` data-audio-src="${escapeAttr(audioUrl)}"` : ""} poster="https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg" style="width:100%; height:100%; position:relative; z-index:10; background:#000;"><source src="${escapeAttr(url)}" type="video/mp4"></video>`;
 
 const iframeHtml = (url) =>
   `<iframe id="mainIframe" src="${escapeAttr(url)}" frameborder="0" allow="autoplay; fullscreen; picture-in-picture" allowfullscreen style="width:100%; height:100%; position:relative; z-index:10;"></iframe>`;
@@ -1422,7 +1446,8 @@ function buildPlayerHtml({ videoId, videoData }) {
       html: `<div id="mainPlayer" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:#000;color:#aaa;position:relative;z-index:10;">直接再生できるストリームURLが見つかりませんでした</div>`,
     };
   }
-  return { mode: "googlevideo", html: videoHtml(rawUrl, videoId) };
+  const audioUrl = videoData && videoData.separateAudio ? videoData.audioUrl || "" : "";
+  return { mode: "googlevideo", html: videoHtml(rawUrl, videoId, audioUrl) };
 }
 
 app.get("/video/:id", async (req, res, next) => {
@@ -1539,7 +1564,7 @@ const shortsHtml = `
             <div id="swipeHint" class="swipe-hint"><i class="fas fa-hand-pointer"></i><span>下にスワイプして次の動画へ移動</span></div>
             
             ${isDirectStreamUrl(videoData.stream_url)
-                ? `<video id="videoPlayer" data-src="${escapeAttr(videoData.stream_url)}" loop playsinline></video>`
+                ? `<video id="videoPlayer" data-src="${escapeAttr(videoData.stream_url)}"${videoData.separateAudio && videoData.audioUrl ? ` data-audio-src="${escapeAttr(videoData.audioUrl)}"` : ""} loop playsinline></video>`
                 : `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:#aaa;">直接再生できるストリームURLが見つかりませんでした</div>`}
 
 
@@ -1633,6 +1658,36 @@ const shortsHtml = `
             return commentsLoadPromise;
         }
 
+        // Invidious の adaptiveFormats は映像と音声が別URLなので、ショートでも同期再生する。
+        function attachShortsAudio(video) {
+            const audioSrc = video && video.dataset ? video.dataset.audioSrc : '';
+            if (!audioSrc || !window.Audio) return;
+            const audio = new Audio(audioSrc);
+            audio.preload = 'auto';
+            let syncing = false;
+            const sync = () => {
+                if (syncing) return;
+                syncing = true;
+                try {
+                    audio.muted = video.muted;
+                    audio.volume = video.volume;
+                    if (video.readyState > 0 && Math.abs(audio.currentTime - video.currentTime) > 0.35) {
+                        audio.currentTime = video.currentTime;
+                    }
+                    if (!video.paused && audio.paused) audio.play().catch(() => {});
+                    if (video.paused && !audio.paused) audio.pause();
+                } catch (e) {} finally { syncing = false; }
+            };
+            video.addEventListener('play', sync);
+            video.addEventListener('playing', sync);
+            video.addEventListener('pause', sync);
+            video.addEventListener('seeked', sync);
+            video.addEventListener('timeupdate', sync);
+            video.addEventListener('volumechange', sync);
+            video.addEventListener('ended', () => audio.pause());
+            sync();
+        }
+
         // window.onload ではなく DOMContentLoaded（画像完了を待たない分だけ早く再生が始まる）
         // ショートも保存済み playbackMode には依存せず、解決済みの direct stream URL だけを再生する。
         document.addEventListener('DOMContentLoaded', () => {
@@ -1642,6 +1697,7 @@ const shortsHtml = `
                 videoEl.style.visibility = 'visible';
                 videoEl.play().catch(() => {});
                 videoEl.ontimeupdate = () => { const p = (videoEl.currentTime / videoEl.duration) * 100; progressBar.style.width = p + '%'; };
+                attachShortsAudio(videoEl);
             }
             loader.classList.add('fade');
             swipeHint.classList.add('show');
@@ -1895,6 +1951,45 @@ const renderedMode = playerState.mode;
         });
     }
 
+    // Invidious の adaptiveFormats は映像と音声が別URLのことがある。
+    let activeSeparateAudio = null;
+    function stopSeparateAudio() {
+        if (!activeSeparateAudio) return;
+        try { activeSeparateAudio.pause(); activeSeparateAudio.src = ''; } catch (e) {}
+        activeSeparateAudio = null;
+    }
+    function attachSeparateAudio(video) {
+        const audioSrc = video && video.dataset ? video.dataset.audioSrc : '';
+        if (!audioSrc || !window.Audio) return null;
+        stopSeparateAudio();
+        const audio = new Audio(audioSrc);
+        audio.preload = 'auto';
+        activeSeparateAudio = audio;
+        let syncing = false;
+        const sync = () => {
+            if (syncing) return;
+            syncing = true;
+            try {
+                audio.muted = video.muted;
+                audio.volume = video.volume;
+                if (video.readyState > 0 && Math.abs(audio.currentTime - video.currentTime) > 0.35) {
+                    audio.currentTime = video.currentTime;
+                }
+                if (!video.paused && audio.paused) audio.play().catch(() => {});
+                if (video.paused && !audio.paused) audio.pause();
+            } catch (e) {} finally { syncing = false; }
+        };
+        video.addEventListener('play', sync);
+        video.addEventListener('playing', sync);
+        video.addEventListener('pause', sync);
+        video.addEventListener('seeked', sync);
+        video.addEventListener('timeupdate', sync);
+        video.addEventListener('volumechange', sync);
+        video.addEventListener('ended', () => audio.pause());
+        sync();
+        return audio;
+    }
+
     async function changeServer(serverName, endpointPath, event) {
         // --- 修正箇所：サーバー名を localStorage に保存 ---
         rememberServer(serverName);
@@ -1920,6 +2015,7 @@ const renderedMode = playerState.mode;
             let newUrl = '';
             if (serverName === 'googlevideo') {
                 const STREAM_URL = ${jsString(videoData.stream_url || "")};
+                const AUDIO_URL = ${jsString(videoData.separateAudio ? videoData.audioUrl || "" : "")};
                 const VIDEO_ID = ${jsString(videoId)};
                 newUrl = STREAM_URL === "youtube-nocookie" ? \`https://www.youtube-nocookie.com/embed/\${VIDEO_ID}?autoplay=1\` : STREAM_URL;
             } else if (serverName === 'Youtube-Pro') {
@@ -1940,9 +2036,14 @@ const renderedMode = playerState.mode;
             } else {
                 playerHtml = \`<video id="mainPlayer" controls autoplay style="width:100%; height:100%; position:relative; z-index:10; background:#000;"><source src="\${newUrl}" type="video/mp4"></video>\`;
             }
+            stopSeparateAudio();
             playerContainer.innerHTML = playerHtml;
             const newVideo = document.getElementById('mainPlayer');
             if (newVideo) { 
+                if (serverName === 'googlevideo' && AUDIO_URL && !isIframe) {
+                    newVideo.dataset.audioSrc = AUDIO_URL;
+                    attachSeparateAudio(newVideo);
+                }
                 newVideo.load(); 
                 newVideo.play().catch(e => console.log("Auto")); 
 
@@ -2068,6 +2169,8 @@ const renderedMode = playerState.mode;
     // DOMContentLoaded ならHTML解析直後に動き出し、プレイヤーは既にバッファリング済み。
     document.addEventListener('DOMContentLoaded', () => {
         markActiveServerOption(RENDERED_MODE);
+        const initialVideo = document.getElementById('mainPlayer');
+        if (initialVideo) attachSeparateAudio(initialVideo);
         loadRecommendations();
 
         const commentsSection = document.getElementById('commentsSection');
