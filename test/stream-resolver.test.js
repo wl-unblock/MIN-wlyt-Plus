@@ -342,3 +342,45 @@ test('全部失敗したときは null を返し、呼び出し側のフォー�
   const result = await resolver.resolve('fffffffffff', { apiList: API_LIST, baseUrl: BASE });
   assert.equal(result, null);
 });
+
+test('ローカル取得元は自身へのHTTPを使わずに解決される', async () => {
+  const fetchImpl = makeFetch({ fail: new Set(['min-tube:fast', 'min-tube:slow']) });
+  const resolver = new StreamResolver({ fetchImpl, deadline: 3000 });
+  const started = Date.now();
+  let receivedSignal = null;
+  const result = await resolver.resolve('localhandler1', {
+    apiList: [],
+    baseUrl: BASE,
+    localHandlers: {
+      'sia-dl': async (_id, signal) => {
+        receivedSignal = signal;
+        return { stream_url: 'https://googlevideo.example/local' };
+      },
+    },
+  });
+
+  assert.equal(result.provider, 'sia-dl');
+  assert.ok(receivedSignal, '中断シグナルがローカル取得元へ渡る');
+  assert.ok(Date.now() - started < 1000, 'HTTP往復なしで即座に解決する');
+  assert.equal(fetchImpl.calls.get('sia-dl'), undefined, '自分自身の /sia-dl を HTTP で叩かない');
+});
+
+test('親シグナルでレース全体を中断できる', async () => {
+  const fetchImpl = makeFetch({
+    fail: new Set(['min-tube:fast', 'min-tube:slow']),
+    latency: { 'sia-dl': 5000 },
+  });
+  const resolver = new StreamResolver({ fetchImpl, deadline: 6000 });
+  const controller = new AbortController();
+  const pending = resolver.resolve('abortparent1', {
+    apiList: [],
+    baseUrl: BASE,
+    localHandlers: {
+      'sia-dl': () => new Promise((resolve) => setTimeout(() => resolve({ stream_url: 'x' }), 5000)),
+    },
+    signal: controller.signal,
+  });
+  setTimeout(() => controller.abort(), 50);
+  const result = await pending;
+  assert.equal(result, null, '中断時は勝者なしで返る');
+});
