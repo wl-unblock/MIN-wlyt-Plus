@@ -280,7 +280,7 @@ let apiListCache = [];
 
 async function updateApiListCache() {
   try {
-    const response = await fetch(API_HEALTH_CHECKER);
+    const response = await fetchWithTimeout(API_HEALTH_CHECKER, {}, 5000);
     if (response.ok) {
       const mainApiList = await response.json();
       if (Array.isArray(mainApiList) && mainApiList.length > 0) {
@@ -293,12 +293,25 @@ async function updateApiListCache() {
   }
 }
 
-updateApiListCache();
-setInterval(updateApiListCache, 1000 * 60 * 10);
+// 起動時に裏で更新するが、serverless のコールドスタートでは最初のリクエストが
+// 完了前に入ることがある。resolveApiList() で「最大1秒だけ」待つようにする。
+let apiListPromise = updateApiListCache();
+const apiListInterval = setInterval(updateApiListCache, 1000 * 60 * 10);
+if (typeof apiListInterval.unref === 'function') apiListInterval.unref();
 
-function fetchWithTimeout(url, options = {}, timeout = 5000) {
+async function resolveApiList(timeout = 1000) {
+  if (apiListCache.length) return apiListCache;
+  if (!apiListPromise) apiListPromise = updateApiListCache();
+  await Promise.race([
+    apiListPromise,
+    new Promise((resolve) => setTimeout(resolve, timeout)),
+  ]).catch(() => {});
+  return apiListCache;
+}
+
+function fetchWithTimeout(url, options = {}, timeout = 5000, fetchImpl = fetch) {
   return Promise.race([
-    fetch(url, options),
+    fetchImpl(url, options),
     new Promise((_, reject) =>
       setTimeout(() => reject(new Error(`Timeout after ${timeout}ms`)), timeout)
     )
@@ -307,7 +320,7 @@ function fetchWithTimeout(url, options = {}, timeout = 5000) {
 
 // ストリーム提供元の上流リクエストを、タイムアウト時に実際に中断する。
 // Promise.race だけで待ち切るとソケットが残り、次の動画取得を遅らせるため。
-async function fetchWithAbort(url, options = {}, timeout = 3500, read = async (response) => response) {
+async function fetchWithAbort(url, options = {}, timeout = 3500, read = async (response) => response, fetchImpl = fetch) {
   const controller = new AbortController();
   const parentSignal = options.signal;
   const abortFromParent = () => controller.abort(parentSignal && parentSignal.reason);
@@ -317,7 +330,7 @@ async function fetchWithAbort(url, options = {}, timeout = 3500, read = async (r
   }
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
-    const response = await fetch(url, { ...options, signal: controller.signal });
+    const response = await fetchImpl(url, { ...options, signal: controller.signal });
     return await read(response);
   } finally {
     clearTimeout(timer);
@@ -336,9 +349,6 @@ function abortOnResponseClose(res) {
     cleanup: () => res.removeListener('close', abortIfDisconnected),
   };
 }
-
-// --- ストリーム解決（全取得元を並列レース + メモリキャッシュ） ---
-const streamResolver = new StreamResolver({ fetchImpl: fetch, timeout: 4000, deadline: 6000 });
 
 // --- メタデータ解決（InnerTube 直結の高速経路。失敗時は従来の yts 経路へフォールバック） ---
 // YT_META=0 で無効化できる。ストリームはここを通らない（player エンドポイントは叩かない）。
@@ -362,6 +372,182 @@ const ytFetch = createProxiedFetch({
   // ローカル検証用。本番では触らないこと（証明書検証を無効にする）。
   rejectUnauthorized: process.env.YT_META_TLS_REJECT !== "0",
 });
+
+// --- ストリーム解決（全取得元を並列レース + メモリキャッシュ） ---
+// IP BAN 環境ではYouTubeや外部APIへの直接接続が届かないため、ストリームも
+// メタデータと同じプロキシプールを通す。検索(Wista)だけは ban されても使えるため
+// 直接 fetch のまま（index.js の wistaSearch を変更しない）。
+// プールを共有することで、メタデータ側で集めたプロキシをそのまま再利用する。
+const streamFetch = createProxiedFetch({
+  proxies: ytProxies,
+  pool: ytFetch.pool,
+  fetchImpl: fetch,
+  tunnelTimeout: 10000,
+  rejectUnauthorized: process.env.YT_META_TLS_REJECT !== "0",
+});
+const streamResolver = new StreamResolver({ fetchImpl: streamFetch, timeout: 4000, deadline: 6000 });
+
+// 取得元ごとの本体。HTTPルートと StreamResolver のローカル取得元の両方から使う。
+// signal は呼び出し側（レースの勝者決定 or クライアント切断）から渡す。
+async function fetchRapidData(videoId, signal) {
+  const selectedKey = keys[Math.floor(Math.random() * keys.length)];
+  const url = `https://${RAPID_API_HOST}/dl?id=${videoId}`;
+  const data = await fetchWithAbort(url, {
+    method: 'GET',
+    headers: {
+      'x-rapidapi-key': selectedKey,
+      'x-rapidapi-host': RAPID_API_HOST,
+      'Content-Type': 'application/json',
+      ...(signal ? { signal } : {}),
+    },
+  }, 3500, async (response) => {
+    if (!response.ok) throw new Error(`RapidAPI HTTP ${response.status}`);
+    return response.json();
+  }, streamFetch);
+
+  if (data.status !== "OK") throw new Error('RapidAPI returned non-OK status');
+  const highResStream = data.adaptiveFormats?.find((f) => f.qualityLabel === '1080p') || data.adaptiveFormats?.[0];
+  const audioStream = data.adaptiveFormats?.find((f) => f.mimeType.includes('audio')) || data.adaptiveFormats?.[data.adaptiveFormats?.length - 1];
+  const channelImageUrl = data.channelThumbnail?.[0]?.url || data.author?.thumbnails?.[0]?.url
+    || `/api/avatar?name=${encodeURIComponent(data.channelTitle || 'Youtube Channel')}`;
+
+  return {
+    stream_url: data.formats?.[0]?.url || "",
+    highstreamUrl: highResStream?.url || "",
+    audioUrl: audioStream?.url || "",
+    videoId: data.id,
+    channelId: data.channelId,
+    channelName: data.channelTitle,
+    channelImage: channelImageUrl,
+    videoTitle: data.title,
+    videoDes: data.description,
+    videoViews: parseInt(data.viewCount) || 0,
+    likeCount: data.likeCount || 0,
+  };
+}
+
+async function fetchSiaDlData(videoId, signal) {
+  const metadataUrl = `https://siawaseok.duckdns.org/api/video2/${videoId}?depth=1`;
+  const [data, rawStreamUrl] = await Promise.all([
+    fetchWithAbort(metadataUrl, { ...(signal ? { signal } : {}) }, 3000, async (response) => {
+      if (!response.ok) throw new Error('Metadata API response was not ok');
+      return response.json();
+    }, streamFetch),
+    streamResolver.getLateUrl(videoId).catch(() => ""),
+  ]);
+  const streamUrl = String(rawStreamUrl || '').trim();
+  if (streamUrl) videoCache.set(videoId, { url: streamUrl, expiry: Date.now() + 60000 });
+  const parseCount = (str) => str ? (parseInt(String(str).replace(/[^0-9]/g, '')) || 0) : 0;
+  return {
+    stream_url: streamUrl,
+    highstreamUrl: streamUrl,
+    audioUrl: "",
+    videoId: data.id,
+    channelId: data.author?.id || "",
+    channelName: data.author?.name || "",
+    channelImage: data.author?.thumbnail || "",
+    videoTitle: data.title,
+    videoDes: data.description?.text || "",
+    videoViews: parseCount(data.views || data.extended_stats?.views_original),
+    likeCount: parseCount(data.likes),
+  };
+}
+
+async function fetchAiFetchData(videoId, signal) {
+  const apiUrl = `https://api.aijimy.com/get?code=get-youtube-videodata&text=${encodeURIComponent(videoId)}`;
+  const noEmbedUrl = `https://noembed.com/embed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}`;
+  const opts = signal ? { signal } : {};
+
+  const metadataPromise = fetchWithAbort(apiUrl, opts, 2500, (response) => response.text(), streamFetch).catch(() => '');
+  const titlePromise = (async () => {
+    try {
+      const data = await fetchWithAbort(noEmbedUrl, opts, 1800, async (response) => {
+        if (!response.ok) return null;
+        return response.json();
+      }, streamFetch);
+      if (data && !data.error) {
+        return { videoTitle: data.title || videoId, channelName: data.author_name || videoId };
+      }
+    } catch (e) { /* 下の検索フォールバックへ */ }
+    if (signal && signal.aborted) return { videoTitle: videoId, channelName: videoId };
+
+    // 検索だけは IP BAN 下でも直接リクエストが使えるため yts をそのまま利用。
+    let searchTimer;
+    try {
+      const searchResults = await Promise.race([
+        yts.GetListByKeyword(videoId, false, 20, 0),
+        new Promise((resolve) => { searchTimer = setTimeout(() => resolve(null), 900); }),
+      ]);
+      const matchedVideo = searchResults?.items?.find((item) => item.id === videoId);
+      if (matchedVideo) {
+        return { videoTitle: matchedVideo.title || videoId, channelName: matchedVideo.author?.name || videoId };
+      }
+    } catch (e) { /* タイトルなしで続行 */ } finally {
+      if (searchTimer) clearTimeout(searchTimer);
+    }
+    return { videoTitle: videoId, channelName: videoId };
+  })();
+  const streamPromise = streamResolver.getLateUrl(videoId).catch(() => "");
+
+  const [textData, titleInfo, rawStreamUrl] = await Promise.all([metadataPromise, titlePromise, streamPromise]);
+  const descriptionMatch = String(textData || '').match(/概要欄:\s*([\s\S]*?)\s*公開日:/);
+  const viewsMatch = String(textData || '').match(/再生回数:\s*(\d+)/);
+  const likesMatch = String(textData || '').match(/高評価数:\s*(\d+)/);
+  const finalStreamUrl = String(rawStreamUrl || '').trim()
+    || `https://www.youtube-nocookie.com/embed/${videoId}`;
+  if (rawStreamUrl) videoCache.set(videoId, { url: finalStreamUrl, expiry: Date.now() + 60000 });
+
+  return {
+    stream_url: finalStreamUrl,
+    highstreamUrl: finalStreamUrl,
+    audioUrl: finalStreamUrl,
+    videoId,
+    channelId: "",
+    channelName: titleInfo.channelName,
+    channelImage: `/api/avatar?name=${encodeURIComponent(titleInfo.channelName)}`,
+    videoTitle: titleInfo.videoTitle,
+    videoDes: descriptionMatch ? descriptionMatch[1].trim() : "",
+    videoViews: viewsMatch ? parseInt(viewsMatch[1], 10) : 0,
+    likeCount: likesMatch ? parseInt(likesMatch[1], 10) : 0,
+  };
+}
+
+const streamLocalHandlers = {
+  'sia-dl': fetchSiaDlData,
+  'rapid': fetchRapidData,
+  'ai-fetch': fetchAiFetchData,
+};
+
+/**
+ * ショート判定。IP BAN 環境では www.youtube.com への直接接続が届かないため
+ * プロキシ経由で HEAD を投げる。/video/:id からも自身の HTTP API を叩かず直接呼ぶ。
+ * 定数(memoryCache / CACHE_TTL / USER_AGENT / isValidId)はこのファイル後半で定義されるが、
+ * 呼び出しは全ルート登録後なので参照時に初期化済み。
+ */
+async function resolveShortStatus(videoId, signal) {
+  const cacheKey = `short:${videoId}`;
+  const cached = memoryCache.get(cacheKey);
+  if (cached && (Date.now() - cached.timestamp < CACHE_TTL)) return cached.data;
+
+  const response = await fetchWithAbort(`https://www.youtube.com/shorts/${videoId}`, {
+    method: 'HEAD',
+    redirect: 'manual',
+    headers: { 'User-Agent': USER_AGENT },
+    ...(signal ? { signal } : {}),
+  }, 3500, (res) => res, streamFetch);
+
+  if (response.status === 429) throw Object.assign(new Error('rate limited'), { status: 429 });
+  let isShort = false;
+  let exists = true;
+  if (response.status === 200) isShort = true;
+  else if (response.status === 302 || response.status === 303) isShort = false;
+  else if (response.status === 404) exists = false;
+
+  const result = { videoId, exists, isShort };
+  setCache(cacheKey, result);
+  return result;
+}
+
 const ytMeta = new YtMetadata({
   fetchImpl: ytFetch,
   timeout: 6000,
@@ -1251,11 +1437,18 @@ let videoData = null;
 const protocol = req.headers['x-forwarded-proto'] || 'http';
 const host = req.headers.host;
 const baseUrl = `${protocol}://${host}`;
+const upstream = abortOnResponseClose(res);
 
 // --- ストリーム取得（高速化版） ---
 // 動画本体が再生可能になった時点で HTML を返す。コメントは /api/comments から後読みし、
 // 上流のコメントAPIが遅いときもプレイヤー表示を待たせない。
-const resolved = await streamResolver.resolve(videoId, { apiList: apiListCache, baseUrl });
+// localHandlers: 自分自身の /rapid 等へ HTTP で往復せず、同一プロセスで取得する。
+const resolved = await streamResolver.resolve(videoId, {
+  apiList: await resolveApiList(),
+  baseUrl,
+  localHandlers: streamLocalHandlers,
+  signal: upstream.signal,
+});
 
 if (resolved) {
   videoData = resolved.data;
@@ -1279,22 +1472,11 @@ let isShortForm = String(videoData.videoTitle).includes('#');
 
 if (isShortForm) {
     try {
-        const shortCheckRes = await fetchWithTimeout(
-            `${protocol}://${host}/short-check/${videoId}`,
-            {},
-            5000
-        );
-
-        if (shortCheckRes.ok) {
-            const shortCheckData = await shortCheckRes.json();
-
-            isShortForm = shortCheckData.isShort === true;
-        } else {
-            isShortForm = false;
-        }
-
+        // 自己HTTP(/short-check)を叩かず、プロキシ付きで直接判定する。
+        const shortCheckData = await resolveShortStatus(videoId, upstream.signal);
+        isShortForm = shortCheckData.isShort === true;
     } catch (e) {
-        console.warn('ショート判定失敗:', e);
+        console.warn('ショート判定失敗:', e && e.message);
         isShortForm = false;
     }
 }
@@ -1555,6 +1737,7 @@ const shortsHtml = `
     </script>
 </body>
 </html>`;
+      upstream.cleanup();
       return res.send(shortsHtml);
     }
 
@@ -2027,8 +2210,12 @@ const renderedMode = playerState.mode;
 </body>
 </html>
     `;
+    upstream.cleanup();
     res.send(html);
-  } catch (err) { next(err); }
+  } catch (err) {
+    upstream.cleanup();
+    next(err);
+  }
 });
 
 app.get("/nothing/*", (req, res) => {
@@ -2039,61 +2226,11 @@ app.post("/api/save-history", express.json(), (req, res) => {
   res.json({ success: true });
 });
 app.get('/rapid/:id', async (req, res) => {
-  const videoId = req.params.id;
   const upstream = abortOnResponseClose(res);
-  const selectedKey = keys[Math.floor(Math.random() * keys.length)];
-
-  const url = `https://${RAPID_API_HOST}/dl?id=${videoId}`;
-  const options = {
-    method: 'GET',
-    headers: {
-      'x-rapidapi-key': selectedKey,
-      'x-rapidapi-host': RAPID_API_HOST,
-      'Content-Type': 'application/json'
-    },
-    signal: upstream.signal,
-  };
-
   try {
-    const data = await fetchWithAbort(url, options, 3500, async (response) => {
-      if (!response.ok) throw new Error(`RapidAPI HTTP ${response.status}`);
-      return response.json();
-    });
+    const data = await fetchRapidData(req.params.id, upstream.signal);
     if (upstream.signal.aborted || res.destroyed) return;
-
-    if (data.status !== "OK") {
-      return res.status(400).json({ error: "Failed to fetch video data" });
-    }
-
-    // --- 多分取得できないから消してもいい ---
-    let channelImageUrl = data.channelThumbnail?.[0]?.url || data.author?.thumbnails?.[0]?.url;
-
-    // 2. アバターURLを作成
-    if (!channelImageUrl) {
-      const name = encodeURIComponent(data.channelTitle || 'Youtube Channel');
-      // UI Avatars を使用
-      channelImageUrl = `/api/avatar?name=${name}`;
-    }
-
-    const highResStream = data.adaptiveFormats?.find(f => f.qualityLabel === '1080p') || data.adaptiveFormats?.[0];
-    const audioStream = data.adaptiveFormats?.find(f => f.mimeType.includes('audio')) || data.adaptiveFormats?.[data.adaptiveFormats?.length - 1];
-
-    const formattedResponse = {
-      stream_url: data.formats?.[0]?.url || "",
-      highstreamUrl: highResStream?.url || "",
-      audioUrl: audioStream?.url || "",
-      videoId: data.id,
-      channelId: data.channelId,
-      channelName: data.channelTitle,
-      channelImage: channelImageUrl, 
-      videoTitle: data.title,
-      videoDes: data.description,
-      videoViews: parseInt(data.viewCount) || 0,
-      likeCount: data.likeCount || 0
-    };
-
-    res.json(formattedResponse);
-
+    res.json(data);
   } catch (error) {
     if (!res.destroyed) {
       console.error(error);
@@ -2139,7 +2276,7 @@ app.get("/api/comments/:videoId", async (req, res) => {
       // 継続トークンは URL エンコードし、API が受け取った値をそのまま中継する。
       const query = continuation ? `?continuation=${encodeURIComponent(continuation)}` : '';
       const url = `${apiBase}/api/comments/${videoId}${query}`;
-      const cRes = await fetchWithTimeout(url, {}, 3000);
+      const cRes = await fetchWithTimeout(url, {}, 3000, streamFetch);
       if (cRes.ok) {
         const data = await cRes.json();
         return res.json(data); // 成功したら即座に返す
@@ -2481,44 +2618,11 @@ frame.addEventListener('click', ()=> {
 });
 
 app.get('/sia-dl/:videoId', async (req, res) => {
-    const videoId = req.params.videoId;
     const upstream = abortOnResponseClose(res);
-
     try {
-        const metadataUrl = `https://siawaseok.duckdns.org/api/video2/${videoId}?depth=1`;
-        // 履歴上は「sia メタデータ → 自サーバー /360 → getlate」の直列3ホップだった。
-        // メタデータと既存 getlate 解決は独立なので並行し、/360 への自己HTTP往復を省く。
-        const [data, rawStreamUrl] = await Promise.all([
-            fetchWithAbort(metadataUrl, { signal: upstream.signal }, 3000, async (response) => {
-                if (!response.ok) throw new Error('Metadata API response was not ok');
-                return response.json();
-            }),
-            streamResolver.getLateUrl(videoId).catch(() => ""),
-        ]);
+        const data = await fetchSiaDlData(req.params.videoId, upstream.signal);
         if (upstream.signal.aborted || res.destroyed) return;
-        const streamUrl = String(rawStreamUrl || '').trim();
-        if (streamUrl) videoCache.set(videoId, { url: streamUrl, expiry: Date.now() + 60000 });
-
-        const parseCount = (str) => {
-            if (!str) return 0;
-            return parseInt(String(str).replace(/[^0-9]/g, '')) || 0;
-        };
-
-        const formattedResponse = {
-            stream_url: streamUrl,
-            highstreamUrl: streamUrl,
-            audioUrl: "",
-            videoId: data.id,
-            channelId: data.author?.id || "",
-            channelName: data.author?.name || "",
-            channelImage: data.author?.thumbnail || "",
-            videoTitle: data.title,
-            videoDes: data.description?.text || "",
-            videoViews: parseCount(data.views || data.extended_stats?.views_original),
-            likeCount: parseCount(data.likes),
-        };
-
-        res.json(formattedResponse);
+        res.json(data);
     } catch (error) {
         if (!res.destroyed) {
             console.error('Error fetching data:', error);
@@ -2530,88 +2634,11 @@ app.get('/sia-dl/:videoId', async (req, res) => {
 });
 
 app.get('/ai-fetch/:videoId', async (req, res) => {
-    const { videoId } = req.params;
     const upstream = abortOnResponseClose(res);
-    const apiUrl = `https://api.aijimy.com/get?code=get-youtube-videodata&text=${encodeURIComponent(videoId)}`;
-    const noEmbedUrl = `https://noembed.com/embed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}`;
-
     try {
-        // 履歴上は aijimy → noembed → /360 を順番に待っていた。
-        // 説明欄・タイトル・getlate URL は独立しているため同時に開始し、失敗時だけ YTS に進む。
-        const metadataPromise = fetchWithAbort(apiUrl, { signal: upstream.signal }, 2500, (response) => response.text())
-            .catch(() => '');
-        const titlePromise = (async () => {
-            try {
-                const data = await fetchWithAbort(noEmbedUrl, { signal: upstream.signal }, 1800, async (response) => {
-                    if (!response.ok) return null;
-                    return response.json();
-                });
-                if (data && !data.error) {
-                    return {
-                        videoTitle: data.title || videoId,
-                        channelName: data.author_name || videoId,
-                    };
-                }
-            } catch (noEmbedError) {
-                // 元の YTS フォールバックを残す
-            }
-            if (upstream.signal.aborted) return { videoTitle: videoId, channelName: videoId };
-
-            // ID 検索で十分なため、旧実装の最大10ページ逐次検索を先頭ページだけに絞る。
-            // 応答の遅い検索がストリームのフォールバックを塞がないよう、待ち時間にも上限を設ける。
-            let searchTimer;
-            try {
-                const searchResults = await Promise.race([
-                    yts.GetListByKeyword(videoId, false, 20, 0),
-                    new Promise((resolve) => {
-                        searchTimer = setTimeout(() => resolve(null), 900);
-                    }),
-                ]);
-                const matchedVideo = searchResults?.items?.find((item) => item.id === videoId);
-                if (matchedVideo) {
-                    return {
-                        videoTitle: matchedVideo.title || videoId,
-                        channelName: matchedVideo.author?.name || videoId,
-                    };
-                }
-            } catch (searchError) {
-                console.error("Search API Error:", searchError);
-            } finally {
-                if (searchTimer) clearTimeout(searchTimer);
-            }
-            return { videoTitle: videoId, channelName: videoId };
-        })();
-        const streamPromise = streamResolver.getLateUrl(videoId).catch(() => "");
-
-        const [textData, titleInfo, rawStreamUrl] = await Promise.all([
-            metadataPromise,
-            titlePromise,
-            streamPromise,
-        ]);
+        const data = await fetchAiFetchData(req.params.videoId, upstream.signal);
         if (upstream.signal.aborted || res.destroyed) return;
-        const descriptionMatch = textData.match(/概要欄:\s*([\s\S]*?)\s*公開日:/);
-        const viewsMatch = textData.match(/再生回数:\s*(\d+)/);
-        const likesMatch = textData.match(/高評価数:\s*(\d+)/);
-        const videoDes = descriptionMatch ? descriptionMatch[1].trim() : "";
-        const videoViews = viewsMatch ? parseInt(viewsMatch[1], 10) : 0;
-        const likeCount = likesMatch ? parseInt(likesMatch[1], 10) : 0;
-        const finalStreamUrl = String(rawStreamUrl || '').trim()
-            || `https://www.youtube-nocookie.com/embed/${videoId}`;
-
-        if (rawStreamUrl) videoCache.set(videoId, { url: finalStreamUrl, expiry: Date.now() + 60000 });
-        res.json({
-            stream_url: finalStreamUrl,
-            highstreamUrl: finalStreamUrl,
-            audioUrl: finalStreamUrl,
-            videoId,
-            channelId: "",
-            channelName: titleInfo.channelName,
-            channelImage: `/api/avatar?name=${encodeURIComponent(titleInfo.channelName)}`,
-            videoTitle: titleInfo.videoTitle,
-            videoDes,
-            videoViews,
-            likeCount,
-        });
+        res.json(data);
     } catch (error) {
         if (!res.destroyed) {
             console.error("Error fetching video data:", error);
@@ -3310,19 +3337,19 @@ app.get('/stream/inv/:videoId', async (req, res) => {
     const randomUA = userAgents[Math.floor(Math.random() * userAgents.length)];
     
     try {
-        const configRes = await fetch("https://raw.githubusercontent.com/woolisbest-honke/min-wlyt-plus/refs/heads/main/assist/inv-check.txt");
-        const extraParams = (await configRes.text()).trim(); 
-        
+        const configRes = await fetchWithTimeout("https://raw.githubusercontent.com/woolisbest-honke/min-wlyt-plus/refs/heads/main/assist/inv-check.txt", {}, 3000, streamFetch);
+        const extraParams = (await configRes.text()).trim();
+
         const targetUrl = `https://yt-comp5.chocolatemoo53.com/companion/latest_version?id=${videoId}${extraParams}`;
 
-        const response = await fetch(targetUrl, {
+        const response = await fetchWithTimeout(targetUrl, {
             method: 'GET',
             headers: {
                 "User-Agent": randomUA,
                 "Accept": "*/*"
             },
             redirect: 'follow'
-        });
+        }, 4000, streamFetch);
 
         if (!response.ok) {
             throw new Error(`HTTP error! status: ${response.status}`);
@@ -3526,41 +3553,14 @@ app.get("/short-check/:id", async (req, res) => {
     return res.status(400).json({ error: "Invalid video ID format" });
   }
 
-  const cacheKey = `short:${videoId}`;
-  const cached = memoryCache.get(cacheKey);
-  if (cached && (Date.now() - cached.timestamp < CACHE_TTL)) {
-    return res.json(cached.data);
-  }
-
   try {
-    const response = await fetch(`https://www.youtube.com/shorts/${videoId}`, {
-      method: "HEAD",
-      redirect: "manual",
-      headers: { "User-Agent": USER_AGENT }
-    });
-
-    if (response.status === 429) {
-      return res.status(429).json({ error: "YouTube rate limit exceeded." });
-    }
-
-    let isShort = false;
-    let exists = true;
-
-    if (response.status === 200) {
-      isShort = true;
-    } else if (response.status === 302 || response.status === 303) {
-      isShort = false; 
-    } else if (response.status === 404) {
-      exists = false;
-    }
-
-    const result = { videoId, exists, isShort };
-    setCache(cacheKey, result);
-
+    const result = await resolveShortStatus(videoId);
     res.setHeader("Cache-Control", "public, max-age=180, s-maxage=300");
     return res.json(result);
-
   } catch (error) {
+    if (error && error.status === 429) {
+      return res.status(429).json({ error: "YouTube rate limit exceeded." });
+    }
     return res.status(500).json({ error: "Internal Server Error" });
   }
 });

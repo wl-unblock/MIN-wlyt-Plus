@@ -120,12 +120,15 @@ test('verification script and docs ship with the fast path', () => {
 });
 
 test('proxy handling stays opt-out and keeps the manual override', () => {
-  const block = index.slice(index.indexOf('const YT_META_ENABLED'));
-  const body = block.slice(0, block.indexOf('// --- ストリーム解決'));
+  const from = index.indexOf('const YT_META_ENABLED');
+  const to = index.indexOf('if (YT_META_ENABLED) {', from);
+  const body = index.slice(from, to === -1 ? undefined : to);
   assert.match(body, /YT_META_PROXY/);
   assert.match(body, /YT_META_PROXY_AUTO/, '自動取得の停止スイッチがある');
   assert.match(body, /ProxyHarvester/, '自動取得が配線されている');
   assert.match(body, /manualProxies\.length \? manualProxies/, '手動指定が最優先');
+  assert.match(body, /new StreamResolver\(\{ fetchImpl: streamFetch/, 'ストリームもプロキシ付き fetch を使う');
+  assert.match(body, /pool: ytFetch\.pool/, 'メタデータとプロキシプールを共有');
   // 自動取得は既定の公開リストを持ち、起動をブロックしない
   const sources = read('lib/proxy-sources.js');
   assert.match(sources, /DEFAULT_SOURCES\s*=/);
@@ -137,18 +140,19 @@ test('proxy handling stays opt-out and keeps the manual override', () => {
   assert.doesNotMatch(tunnel, /require\(['"]socks-proxy-agent['"]\)/);
 });
 
-test('既存4方式を維持し、履歴で見つかった直列ホップと不要な待ちを削る', () => {
+test('既存4方式を維持し、自己HTTPを排除して直列ホップと不要な待ちを削る', () => {
   const resolver = read('lib/stream-resolver.js');
-  const routeBlock = (start, end) => {
+  const fnBlock = (start, end) => {
     const from = index.indexOf(start);
-    assert.notEqual(from, -1, `${start} route exists`);
+    assert.notEqual(from, -1, `${start} exists`);
     const to = index.indexOf(end, from);
     return index.slice(from, to === -1 ? undefined : to);
   };
 
-  const sia = routeBlock("app.get('/sia-dl/:videoId'", "app.get('/ai-fetch/:videoId'");
-  const ai = routeBlock("app.get('/ai-fetch/:videoId'", 'app.get("/youtube-pro"');
-  const rapid = routeBlock("app.get('/rapid/:id'", "app.get('/streams'");
+  const sia = fnBlock('async function fetchSiaDlData', 'async function fetchAiFetchData');
+  const ai = fnBlock('async function fetchAiFetchData', 'const streamLocalHandlers');
+  const rapid = fnBlock('async function fetchRapidData', 'async function fetchSiaDlData');
+  const videoPage = fnBlock('app.get("/video/:id"', 'app.get("/nothing/*"');
 
   assert.match(resolver, /name: `min-tube:/, 'Min-Tube API 経路を維持');
   assert.match(sia, /Promise\.all/, 'Sia メタデータとストリームを並列取得');
@@ -156,13 +160,14 @@ test('既存4方式を維持し、履歴で見つかった直列ホップと不�
   assert.doesNotMatch(sia, /\/360\//, 'Sia の自サーバーへの往復を除去');
   assert.match(rapid, /fetchWithAbort\(/, 'RapidAPI 上流を時間切れ時に中断');
   assert.match(index, /function abortOnResponseClose\(/, '勝者決定後の切断を個別の上流にも伝える');
-  assert.match(sia, /abortOnResponseClose\(res\)/);
-  assert.match(rapid, /abortOnResponseClose\(res\)/);
-  assert.match(ai, /abortOnResponseClose\(res\)/);
   assert.match(ai, /Promise\.all/, 'AI メタデータ・タイトル・ストリームを並列取得');
   assert.match(ai, /streamResolver\.getLateUrl\(videoId\)/, 'AI 経路も同じ getlate 解決を再利用');
   assert.doesNotMatch(ai, /\/360\//, 'AI 経路も自サーバーへの往復を除去');
   assert.match(ai, /GetListByKeyword\(videoId, false, 20, 0\)/, 'YTS の既存補助情報は残し、10ページ逐次検索を避ける');
+  assert.match(videoPage, /localHandlers: streamLocalHandlers/, '動画ページはローカル取得元を直接呼ぶ');
+  assert.match(videoPage, /resolveShortStatus\(videoId, upstream\.signal\)/, 'ショート判定も自己HTTPを叩かない');
+  assert.doesNotMatch(videoPage, /\/short-check\//, '動画ページから自身の API への往復がない');
+  assert.match(resolver, /runProvider\(provider, controller\.signal\)/, 'インプロセス取得元をレースに参加させる');
   assert.match(resolver, /fastFallback: true/, '起動済み Rapid の成功は遅い主系を待たず採用');
   assert.match(resolver, /controller\.abort\(\)/, 'レース敗者の上流リクエストを中断');
   assert.match(resolver, /this\.inflight = new Map\(\)/, '同一動画の同時要求を集約');
