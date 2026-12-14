@@ -310,3 +310,42 @@ test('YouTube 本体の 429/403 は拒否として数えて即座に回路を開
     assert.ok(calls > 0);
   });
 });
+
+test('意図的な中断はプロキシの失敗として数えない', async () => {
+  const fetchImpl = createProxiedFetch({
+    proxies: 'http://127.0.0.1:1',
+    fetchImpl: (_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        reject(err);
+      }, { once: true });
+    }),
+  });
+  const controller = new AbortController();
+  const pending = fetchImpl('https://example.invalid/', { signal: controller.signal });
+  controller.signal.streamRaceCancel = true; // StreamResolver の勝者決定による中断を再現
+  controller.abort();
+  await assert.rejects(pending, /aborted/);
+  const status = fetchImpl.status();
+  assert.strictEqual(status.proxies[0].failures, 0, 'レースで負けただけなら冷却しない');
+  assert.strictEqual(status.proxies[0].coolingFor, 0);
+});
+
+test('http の取得元には http エージェントを使う（https エージェント誤用の回帰）', async () => {
+  const http = require('http');
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{"ok":true}');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const url = `http://127.0.0.1:${server.address().port}/api/video/x`;
+    const fetchImpl = createProxiedFetch({ proxies: [], fetchImpl: nodeFetch });
+    const res = await fetchImpl(url, { method: 'GET', headers: { Accept: 'application/json' } });
+    assert.strictEqual(res.status, 200);
+    assert.deepStrictEqual(await res.json(), { ok: true });
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
