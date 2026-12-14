@@ -1359,6 +1359,8 @@ const iframeHtml = (url) =>
   `<iframe id="mainIframe" src="${escapeAttr(url)}" frameborder="0" allow="autoplay; fullscreen; picture-in-picture" allowfullscreen style="width:100%; height:100%; position:relative; z-index:10;"></iframe>`;
 
 const isEmbedUrl = (url) => typeof url === "string" && url.includes("embed");
+const isDirectStreamUrl = (url) =>
+  typeof url === "string" && url.trim() !== "" && url !== "youtube-nocookie" && !isEmbedUrl(url);
 
 /**
  * 動画サーバー（再生モード）ごとの URL を引く。
@@ -1406,26 +1408,21 @@ async function resolveModeUrl(mode, videoId, baseUrl) {
  * クライアントの window.onload と追加 fetch を待たず、
  * HTML の解析中にストリームのバッファリングが始まる。
  */
-async function buildPlayerHtml({ videoId, videoData, baseUrl, mode }) {
+/**
+ * 初期再生は常に解決済みのストリームURLを <video src> で再生する。
+ * 保存済みの playbackMode はメニューを選んだ後の切り替えにだけ使い、
+ * ページを開いた瞬間の埋め込みフォールバックは行わない。
+ * 直接再生できないURL（embed / youtube-nocookie）はプレイヤーを出さない。
+ */
+function buildPlayerHtml({ videoId, videoData }) {
   const rawUrl = (videoData && videoData.stream_url) || "";
-  const fallbackUrl = !rawUrl || rawUrl === "youtube-nocookie"
-    ? `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1`
-    : rawUrl;
-
-  const renderFallback = () => ({
-    mode: "googlevideo",
-    html: isEmbedUrl(fallbackUrl) ? iframeHtml(fallbackUrl) : videoHtml(fallbackUrl, videoId),
-  });
-
-  if (!mode || mode === "googlevideo") return renderFallback();
-
-  const resolved = await resolveModeUrl(mode, videoId, baseUrl);
-  if (!resolved) return renderFallback();
-
-  return {
-    mode,
-    html: resolved.type === "iframe" ? iframeHtml(resolved.url) : videoHtml(resolved.url, videoId),
-  };
+  if (!isDirectStreamUrl(rawUrl)) {
+    return {
+      mode: "googlevideo",
+      html: `<div id="mainPlayer" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:#000;color:#aaa;position:relative;z-index:10;">直接再生できるストリームURLが見つかりませんでした</div>`,
+    };
+  }
+  return { mode: "googlevideo", html: videoHtml(rawUrl, videoId) };
 }
 
 app.get("/video/:id", async (req, res, next) => {
@@ -1457,8 +1454,16 @@ if (resolved) {
   }
 }
 
-if (!videoData || !videoData.stream_url) {
-  videoData = { videoTitle: "再生できない動画", stream_url: "youtube-nocookie" };
+// 直接再生できないURL（embed / youtube-nocookie プレースホルダ）は初期描画の対象から外す。
+// メニューで明示的に googlevideo を選んだ時だけ既存の iframe フォールバックを使えるように、
+// 値自体は sentinel のまま残す（isDirectStreamUrl が false を返すので初期描画には出ない）。
+if (!videoData || !isDirectStreamUrl(videoData.stream_url)) {
+  videoData = {
+    ...(videoData || {}),
+    videoTitle: videoData?.videoTitle || "再生できない動画",
+    channelName: videoData?.channelName || "",
+    stream_url: "youtube-nocookie",
+  };
 }
 
 // 上流がタイトルを返さない場合でもページ描画を壊さない
@@ -1533,10 +1538,11 @@ const shortsHtml = `
             <a href="/" class="top-nav"><i class="fas fa-arrow-left"></i></a>
             <div id="swipeHint" class="swipe-hint"><i class="fas fa-hand-pointer"></i><span>下にスワイプして次の動画へ移動</span></div>
             
-            ${videoData.stream_url !== "youtube-nocookie" 
-                ? `<video id="videoPlayer" data-src="${videoData.stream_url}" loop playsinline></video>` 
-                : `<iframe id="videoIframe" data-src="https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&controls=0&loop=1&playlist=${videoId}&modestbranding=1&rel=0" allow="autoplay"></iframe>`}
-            
+            ${isDirectStreamUrl(videoData.stream_url)
+                ? `<video id="videoPlayer" data-src="${escapeAttr(videoData.stream_url)}" loop playsinline></video>`
+                : `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:#aaa;">直接再生できるストリームURLが見つかりませんでした</div>`}
+
+
             <div class="progress-container"><div id="progressBar" class="progress-bar"></div></div>
             <div class="side-bar">
                 <div class="action-btn"><div class="btn-icon"><i class="fas fa-thumbs-up"></i></div><span>${videoData.likeCount || '評価'}</span></div>
@@ -1628,71 +1634,15 @@ const shortsHtml = `
         }
 
         // window.onload ではなく DOMContentLoaded（画像完了を待たない分だけ早く再生が始まる）
-        document.addEventListener('DOMContentLoaded', async () => {
-            // 設定から保存された再生方法を取得
-            const savedMode = localStorage.getItem('playbackMode') || 'googlevideo';
-
-            async function initShortsPlayer() {
-                const videoEl = document.getElementById('videoPlayer');
-                const iframeEl = document.getElementById('videoIframe');
-
-                if (savedMode === 'youtube-nocookie') {
-                    // youtube-nocookie: video要素があればiframeに差し替え
-                    const targetIframe = iframeEl || document.createElement('iframe');
-                    if (!iframeEl) {
-                        targetIframe.id = 'videoIframe';
-                        targetIframe.setAttribute('allow', 'autoplay');
-                        targetIframe.setAttribute('allowfullscreen', '');
-                        targetIframe.style.cssText = 'width:100%; height:100%; object-fit:cover; border:none; position:relative; z-index:11;';
-                        if (videoEl) videoEl.replaceWith(targetIframe);
-                        else document.querySelector('.video-container').insertBefore(targetIframe, document.querySelector('.progress-container'));
-                    }
-                    targetIframe.src = \`https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&controls=0&loop=1&playlist=${videoId}&modestbranding=1&rel=0\`;
-                    targetIframe.style.visibility = 'visible';
-
-                } else if (savedMode !== 'googlevideo' && videoEl) {
-                    // DL-Pro などその他のモード: エンドポイントからURLを取得して再生
-                    const endpointMap = { 'DL-Pro': '/360/${videoId}' };
-                    const endpoint = endpointMap[savedMode];
-                    if (endpoint) {
-                        try {
-                            const res = await fetch(endpoint);
-                            if (res.ok) {
-                                const url = await res.text();
-                                videoEl.src = url;
-                                videoEl.style.visibility = 'visible';
-                                videoEl.play().catch(() => {});
-                                videoEl.ontimeupdate = () => { const p = (videoEl.currentTime / videoEl.duration) * 100; progressBar.style.width = p + '%'; };
-                                return;
-                            }
-                        } catch (e) {
-                            console.warn('ショート: エンドポイント取得失敗、googlevideoにフォールバック', e);
-                        }
-                    }
-                    // フォールバック: googlevideo
-                    if (videoEl.dataset.src) {
-                        videoEl.src = videoEl.dataset.src;
-                        videoEl.style.visibility = 'visible';
-                        videoEl.play().catch(() => {});
-                        videoEl.ontimeupdate = () => { const p = (videoEl.currentTime / videoEl.duration) * 100; progressBar.style.width = p + '%'; };
-                    }
-
-                } else {
-                    // デフォルト: googlevideo (またはサーバーがnocookieを返した場合はiframe)
-                    if (videoEl && videoEl.dataset.src) {
-                        videoEl.src = videoEl.dataset.src;
-                        videoEl.style.visibility = 'visible';
-                        videoEl.play().catch(() => {});
-                        videoEl.ontimeupdate = () => { const p = (videoEl.currentTime / videoEl.duration) * 100; progressBar.style.width = p + '%'; };
-                    }
-                    if (iframeEl && iframeEl.dataset.src) {
-                        iframeEl.src = iframeEl.dataset.src;
-                        iframeEl.style.visibility = 'visible';
-                    }
-                }
+        // ショートも保存済み playbackMode には依存せず、解決済みの direct stream URL だけを再生する。
+        document.addEventListener('DOMContentLoaded', () => {
+            const videoEl = document.getElementById('videoPlayer');
+            if (videoEl && videoEl.dataset.src) {
+                videoEl.src = videoEl.dataset.src;
+                videoEl.style.visibility = 'visible';
+                videoEl.play().catch(() => {});
+                videoEl.ontimeupdate = () => { const p = (videoEl.currentTime / videoEl.duration) * 100; progressBar.style.width = p + '%'; };
             }
-
-            await initShortsPlayer();
             loader.classList.add('fade');
             swipeHint.classList.add('show');
             setTimeout(() => { swipeHint.classList.remove('show'); }, 300);
@@ -1743,8 +1693,8 @@ const shortsHtml = `
 
     // --- STANDARD VIDEO MODE HTML ---
     // プレイヤーはサーバー側で直接書き込む（window.onload と追加fetchを待たない = 最速起動）
-const playbackMode = (req.cookies && req.cookies.playbackMode) || "googlevideo";
-const playerState = await buildPlayerHtml({ videoId, videoData, baseUrl, mode: playbackMode });
+// 初期描画は保存済みモードに依存させず、常に direct stream URL で再生する。
+const playerState = buildPlayerHtml({ videoId, videoData });
 const playerHtml = playerState.html;
 const renderedMode = playerState.mode;
 
@@ -1929,18 +1879,8 @@ const renderedMode = playerState.mode;
     }
     updateSubBtnUI();
 
-    const SERVER_ENDPOINTS = {
-        'googlevideo':        '',
-        'youtube-nocookie':   '/nocookie/${safeId}',
-        'DL-Pro':             '/360/${safeId}',
-        'YoutubeEdu-Kahoot':  '/kahoot-edu/${safeId}',
-        'YoutubeEdu-Scratch': '/scratch-edu/${safeId}',
-        'Youtube-Pro':        '/pro-stream/${safeId}',
-        'Elixir-Network': '/stream-network/${safeId}'
-    };
-
-    // 選んだ動画サーバーは cookie にも保存する。
-    // 次に開く動画ページではサーバー側でそのモードのプレイヤーを直接描画できる（= 追加fetch不要）。
+    // 選んだ動画サーバーは cookie / localStorage に保存する。
+    // 保存値はメニュー選択の履歴として扱い、次に開くページの初期再生には使わない。
     function rememberServer(serverName) {
         localStorage.setItem('playbackMode', serverName);
         document.cookie = 'playbackMode=' + encodeURIComponent(serverName) + '; path=/; max-age=31536000; samesite=lax';
@@ -2120,7 +2060,8 @@ const renderedMode = playerState.mode;
             \`).join('');
         }
     }
-    // サーバー側が描画済みのモード。これと違うモードが保存されていた時だけ差し替える。
+    // 初期描画モード（常に googlevideo = 解決済み direct stream URL）。
+    // 保存済み playbackMode はメニューを選んだ時だけ適用し、読み込み直後は差し替えない。
     const RENDERED_MODE = ${jsString(renderedMode)};
 
     // window.onload は全リソース（画像・フォント）の完了を待ってしまうため使わない。
@@ -2142,10 +2083,7 @@ const renderedMode = playerState.mode;
             loadComments();
         }
 
-        const savedMode = localStorage.getItem('playbackMode') || 'googlevideo';
-        if (savedMode !== RENDERED_MODE && SERVER_ENDPOINTS.hasOwnProperty(savedMode)) {
-            changeServer(savedMode, SERVER_ENDPOINTS[savedMode], null);
-        }
+        // 保存済みモードは restored しない。ユーザーがメニューから選んだ時のみ changeServer が走る。
     });
 
     const searchInput = document.getElementById('searchInput');

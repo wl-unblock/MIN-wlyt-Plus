@@ -133,6 +133,19 @@ test('プレイヤーはサーバー側で描画済み（追加fetch・window.on
   assert.doesNotMatch(html, /class="spinner"><\/div><\/div>\s*\n\s*<\/div>\s*\n\s*<div id="videoLoadingOverlay"/, 'プレースホルダのままになっていない');
 });
 
+test('保存済み playbackMode があっても初期再生は direct stream URL 固定', async () => {
+  // ブラウザの localStorage はテストから触れないため、従来の保存経路だった cookie を送る。
+  const html = await (await get(`/video/${VIDEO_ID}`, {
+    cookie: 'playbackMode=youtube-nocookie',
+  })).text();
+
+  // 手動切り替え用の changeServer() 内にも iframe 生成文字列は残るため、
+  // 初期マークアップ（playerWrapper の直下）を直接確認する。
+  assert.match(html, /<div id="playerWrapper"[^>]*>\s*<video id="mainPlayer"[^>]*><source src="https:\/\/rr1---sn-mock/, '初期描画は direct URL の video 要素');
+  assert.doesNotMatch(html, /localStorage\.getItem\('playbackMode'\)/, '読み込み時に保存モードを復元しない');
+  assert.doesNotMatch(html, /changeServer\(savedMode/, '保存モードによる自動 changeServer を残さない');
+});
+
 test('タイトルに引用符や </script> が入ってもページの JS が壊れない', async () => {
   const html = await (await get(`/video/${VIDEO_ID}`)).text();
   const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
