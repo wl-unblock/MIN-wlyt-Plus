@@ -186,6 +186,18 @@ test('安定 Invidious インスタンスが直接URL取得元として配線さ
   assert.match(resolver, /index === 0 \? 'invidious'/, 'レースに Invidious 取得元が含まれる');
 });
 
+test('Piped インスタンスが direct URL 取得元として配線されている', () => {
+  const resolver = read('lib/stream-resolver.js');
+  const root = read('index.js');
+
+  assert.match(resolver, /PIPED_BASES\s*=\s*\[/, 'Piped 一覧がコード内に固定されている');
+  assert.match(resolver, /https:\/\/pipedapi\.ducks\.party/, '実応答確認済みの Piped を先頭に置く');
+  assert.match(root, /'piped': fetchPipedData/, 'Piped がローカル取得元として登録されている');
+  assert.match(root, /\/streams\//, 'Piped の streams API を叩く');
+  assert.match(resolver, /normalizePipedVideo/, 'videoStreams / audioStreams を共通形式へ正規化する');
+  assert.match(resolver, /index === 0 \? 'piped'/, 'レースに Piped 取得元が含まれる');
+});
+
 test('再生モードは共通モジュールと JSON API に集約されている', () => {
   const root = read('index.js');
   const modes = read('lib/playback-modes.js');

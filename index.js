@@ -6,7 +6,13 @@ const fetch = require("node-fetch");
 const cookieParser = require("cookie-parser");
 const https = require("https");
 const fs = require('fs');
-const { StreamResolver, normalizeInvidiousVideo, INVIDIOUS_BASES } = require("./lib/stream-resolver");
+const {
+  StreamResolver,
+  normalizeInvidiousVideo,
+  normalizePipedVideo,
+  INVIDIOUS_BASES,
+  PIPED_BASES,
+} = require("./lib/stream-resolver");
 const {
   buildNocookieUrl,
   buildElixirUrl,
@@ -535,11 +541,28 @@ async function fetchInvidiousData(videoId, signal, base = INVIDIOUS_BASES[0]) {
   return normalized;
 }
 
+// Piped /streams/:id から直接再生 URL を引く保険経路。
+// muxed が無い場合は videoOnly と audioStreams を分離して返す。
+async function fetchPipedData(videoId, signal, base = PIPED_BASES[0]) {
+  const url = `${base}/streams/${encodeURIComponent(videoId)}`;
+  const data = await fetchWithAbort(url, { ...(signal ? { signal } : {}) }, 3000, async (response) => {
+    if (!response.ok) throw new Error(`Piped HTTP ${response.status}`);
+    return response.json();
+  }, streamFetch);
+  const normalized = normalizePipedVideo(data);
+  if (normalized && !normalized.videoId) normalized.videoId = videoId;
+  if (!normalized || !isDirectStreamUrl(normalized.stream_url)) {
+    throw new Error('Piped returned no direct stream URL');
+  }
+  return normalized;
+}
+
 const streamLocalHandlers = {
   'sia-dl': fetchSiaDlData,
   'rapid': fetchRapidData,
   'ai-fetch': fetchAiFetchData,
   'invidious': fetchInvidiousData,
+  'piped': fetchPipedData,
 };
 
 // --- 動画サーバー（再生モード）の共通解決 ---

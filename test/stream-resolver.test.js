@@ -3,7 +3,7 @@
 const test = require('node:test');
 const { afterEach } = require('node:test');
 const assert = require('node:assert/strict');
-const { StreamResolver, TIER, INVIDIOUS_BASES, normalizeInvidiousVideo } = require('../lib/stream-resolver');
+const { StreamResolver, TIER, INVIDIOUS_BASES, PIPED_BASES, normalizeInvidiousVideo, normalizePipedVideo } = require('../lib/stream-resolver');
 
 /**
  * 取得元ごとの応答時間モデル（index.js の履歴から実際のホップ数を数えて想定した値）。
@@ -426,7 +426,7 @@ test('Invidious の muxed format があれば音声の別トラックを使わ�
 test('Invidious は多数のインスタンスを段差付きでレースに登録する', () => {
   const resolver = new StreamResolver({ fetchImpl: async () => { throw new Error('unused'); } });
   const providers = resolver.providers('dQw4w9WgXcQ', { baseUrl: BASE });
-  const invidious = providers.filter((provider) => provider.tier === TIER.INVIDIOUS);
+  const invidious = providers.filter((provider) => provider.tier === TIER.INVIDIOUS && provider.name.startsWith('invidious'));
 
   assert.ok(INVIDIOUS_BASES.length >= 30, '多数のインスタンスを固定で持つ');
   assert.equal(invidious.length, INVIDIOUS_BASES.length, '全インスタンスが取得元として登録される');
@@ -438,4 +438,66 @@ test('Invidious は多数のインスタンスを段差付きでレースに登�
     invidious.every((provider) => provider.url.startsWith('https://')),
     'https のインスタンスだけを登録する'
   );
+});
+
+test('Piped は muxed を優先し、無ければ映像と音声を分離して返す', () => {
+  const muxed = normalizePipedVideo({
+    title: 'mock',
+    uploader: 'Mock',
+    videoStreams: [
+      { quality: '1080p', mimeType: 'video/mp4', videoOnly: true, url: 'https://pipedproxy.example/1080' },
+      { quality: '360p', mimeType: 'video/mp4', videoOnly: false, url: 'https://pipedproxy.example/muxed' },
+    ],
+    audioStreams: [
+      { mimeType: 'audio/mp4', bitrate: 128000, url: 'https://pipedproxy.example/audio' },
+    ],
+  });
+  assert.equal(muxed.stream_url, 'https://pipedproxy.example/muxed');
+  assert.equal(muxed.separateAudio, false);
+
+  const separate = normalizePipedVideo({
+    title: 'mock',
+    videoStreams: [
+      { quality: '1080p', mimeType: 'video/webm', videoOnly: true, url: 'https://pipedproxy.example/1080.webm' },
+      { quality: '360p', mimeType: 'video/mp4', videoOnly: true, url: 'https://pipedproxy.example/360.mp4' },
+    ],
+    audioStreams: [
+      { mimeType: 'audio/webm', bitrate: 160000, url: 'https://pipedproxy.example/opus' },
+      { mimeType: 'audio/mp4', bitrate: 128000, url: 'https://pipedproxy.example/aac' },
+    ],
+  });
+  assert.equal(separate.stream_url, 'https://pipedproxy.example/360.mp4');
+  assert.equal(separate.audioUrl, 'https://pipedproxy.example/aac');
+  assert.equal(separate.separateAudio, true);
+});
+
+test('Piped は多数のインスタンスを段差付きでレースに登録する', () => {
+  const resolver = new StreamResolver({ fetchImpl: async () => { throw new Error('unused'); } });
+  const providers = resolver.providers('dQw4w9WgXcQ', { baseUrl: BASE });
+  const piped = providers.filter((provider) => provider.name.startsWith('piped'));
+
+  assert.ok(PIPED_BASES.length >= 15, '多数の Piped インスタンスを固定で持つ');
+  assert.equal(piped.length, PIPED_BASES.length, '全 Piped インスタンスが登録される');
+  assert.equal(piped[0].name, 'piped');
+  assert.equal(piped[0].url, 'https://pipedapi.ducks.party/streams/dQw4w9WgXcQ');
+  assert.equal(piped[0].delay, 450);
+  assert.equal(piped[1].delay, 500);
+});
+
+test('Piped ローカル取得元には各インスタンスの base URL が渡る', async () => {
+  const seen = [];
+  const resolver = new StreamResolver({ fetchImpl: async () => { throw new Error('unused'); } });
+  const providers = resolver.providers('dQw4w9WgXcQ', {
+    localHandlers: {
+      piped: (videoId, signal, base) => {
+        seen.push({ videoId, base });
+        return { stream_url: `https://${new URL(base).host}/videoplayback` };
+      },
+    },
+  });
+  const piped = providers.find((provider) => provider.name === 'piped');
+  const out = await piped.run(new AbortController().signal);
+
+  assert.equal(out.stream_url, 'https://pipedapi.ducks.party/videoplayback');
+  assert.deepEqual(seen[0], { videoId: 'dQw4w9WgXcQ', base: PIPED_BASES[0] });
 });

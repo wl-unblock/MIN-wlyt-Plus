@@ -32,11 +32,14 @@
    - 検索（`wistaSearch`）は ban 下でも到達できるため、従来どおり直接 `fetch` を使う（`SEARCH_ONLY_BEGIN` ブロックは変更しない）。
    - レースで負けた取得元の中断（AbortError）はプロキシの故障として数えない。これにより、勝つたびに別プロキシが冷却されて使えるプロキシが枯れる問題を防ぐ。
 
-3. **Invidious 保険経路**
-- インスタンス一覧は `lib/stream-resolver.js` の `INVIDIOUS_BASES` にコード内固定（環境変数なし）。先頭は `https://yt.chocolatemoo53.com/`、2番目は実応答確認済みの `https://invidious.ducks.party/`、以降は既存 `all_instance.txt` 由来の候補を計45件格納。
-- 主系（Min-Tube API / sia-dl）が 300ms 以内に答えれば発射しない。主系が失敗した場合、各インスタンスを50msずつずらして発射し、`/api/v1/videos/:id` の `formatStreams` または `adaptiveFormats` から直接 `googlevideo.com` URL を取り出す。
-   - `formatStreams` が空で映像と音声が別トラックの場合、`separateAudio` と `audioUrl` を返し、クライアント側で `<video>` と音声を同期再生する。
-   - 実確認例（2026-12-15）: `dQw4w9WgXcQ` で `streamHost` / `audioHost` ともに `*.googlevideo.com` を取得。
+3. **Invidious / Piped 保険経路**
+- Invidious 一覧は `lib/stream-resolver.js` の `INVIDIOUS_BASES` にコード内固定（環境変数なし）。先頭は `https://yt.chocolatemoo53.com/`、2番目は実応答確認済みの `https://invidious.ducks.party/`、以降は既存 `all_instance.txt` 由来の候補を計45件格納。
+- Piped 一覧は同じく `PIPED_BASES` に19件固定。先頭は実応答確認済みの `https://pipedapi.ducks.party` と `https://pipedapi.treffler.cloud`。
+- 主系（Min-Tube API / sia-dl）が 300ms 以内に答えれば発射しない。主系が失敗した場合、Invidious を300msから50msずつ、Piped を450msから50msずつ発射する。
+  - Invidious: `/api/v1/videos/:id` の `formatStreams` または `adaptiveFormats` から直接 URL を取り出す。
+  - Piped: `/streams/:id` の `videoStreams`（muxed 優先）と `audioStreams` から直接 URL を取り出す。
+  - 映像と音声が別トラックの場合は `separateAudio` と `audioUrl` を返し、クライアント側で `<video>` と音声を同期再生する。
+  - 実確認例（2026-12-15）: Invidious は映像・音声とも `*.googlevideo.com` で HTTP 206、Piped は `piped-proxy.ducks.party` / `pipedproxy.treffler.cloud` から MP4 を取得できた。
 
 4. **既存の性質（維持）**
    - ティア（PRIMARY / INVIDIOUS / SECONDARY / EMBED）、600ms ヘッジ、Rapid の即時フォールバック、敗者の中断、single-flight、TTL キャッシュは維持する。
@@ -45,7 +48,7 @@
 ## 環境変数
 
 - 既存の `YT_META_PROXY` / `YT_META_PROXY_AUTO` / `YT_META_PROXY_SOURCES` / `YT_META_TLS_REJECT` をそのままストリームにも利用する。
-- Invidious インスタンスは環境変数で受け取らず、`INVIDIOUS_BASES` に固定する。
+- Invidious / Piped インスタンスは環境変数で受け取らず、`INVIDIOUS_BASES` / `PIPED_BASES` に固定する。
 
 ## 検証
 
@@ -54,4 +57,4 @@ npm ci
 npm test
 ```
 
-`test/stability.test.js` が自己 HTTP の残存と Invidious 配線、`test/stream-resolver.test.js` がローカル取得元のレース参加と Invidious 正規化、`test/proxy-tunnel.test.js` が中断時の冷却抑止を検証する。
+`test/stability.test.js` が自己 HTTP の残存と Invidious / Piped 配線、`test/stream-resolver.test.js` がローカル取得元のレース参加と Invidious / Piped 正規化、`test/proxy-tunnel.test.js` が中断時の冷却抑止を検証する。
