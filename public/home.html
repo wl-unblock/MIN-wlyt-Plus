@@ -2151,11 +2151,12 @@ if (!currentUrl.includes("projects") && !currentUrl.includes("private") && !curr
         const res = await fetch('/version');
         if (!res.ok) return;
         const data = await res.json();
-        if (data && data.version) {
+        const appVersion = data && (data.version || data["min-wlyt-plus"]);
+        if (appVersion) {
           const badge = document.getElementById('appVersion');
           const textEl = badge.querySelector('.version-badge-text');
           if (badge && textEl) {
-            textEl.textContent = 'v' + data.version;
+            textEl.textContent = 'v' + appVersion;
             badge.classList.add('show');
           }
         }

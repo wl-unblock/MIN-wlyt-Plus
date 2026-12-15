@@ -237,3 +237,24 @@ test('/api/inv/channel の Invidious 保険はタイムアウト付きで呼ぶ'
   assert.match(body, /fetchWithTimeout\(url, \{\}, 4000, streamFetch\)/);
   assert.doesNotMatch(body, /const response = await fetch\(url\)/);
 });
+
+test('バージョン表記は 1.1.0 に揃っている', () => {
+  const root = path.join(__dirname, '..');
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  const lock = JSON.parse(fs.readFileSync(path.join(root, 'package-lock.json'), 'utf8'));
+  const ver = JSON.parse(fs.readFileSync(path.join(root, 'public/raw/version.json'), 'utf8'));
+  const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
+  assert.strictEqual(pkg.version, '1.1.0');
+  assert.strictEqual(lock.version, '1.1.0');
+  assert.strictEqual(lock.packages[''].version, '1.1.0');
+  assert.strictEqual(ver['min-wlyt-plus'], '1.1.0');
+  assert.match(readme, /### ver1\.1\.0/);
+});
+
+test('ホームのバージョンバッジは min-wlyt-plus キーを読む', () => {
+  const root = path.join(__dirname, '..');
+  const home = fs.readFileSync(path.join(root, 'public/home.html'), 'utf8');
+  const sw = fs.readFileSync(path.join(root, 'sw.js'), 'utf8');
+  assert.match(home, /data\.version \|\| data\["min-wlyt-plus"\]/);
+  assert.match(sw, /min-wlyt-plus-v4/);
+});

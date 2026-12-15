@@ -4,6 +4,8 @@ CG / YouTube web app.
 「Min-wlyt-Plus」は、YouTube や動画視聴をより快適にするための Web アプリです。  
 ブラウザからすぐにアクセスでき、PC・スマホ問わず軽量に動作することを目指しています。
 
+- 現行バージョン: **v1.1.0**（`package.json` / `public/raw/version.json` の `min-wlyt-plus` と一致）
+
 ---
 
 ## 特徴
@@ -12,6 +14,47 @@ CG / YouTube web app.
 - **ホスティングしやすい:** Vercel / Render などの PaaS に対応しやすい構造（Railway は設定方式の確認が必要）
 - **Node.js 対応:** Node.js 24.x を推奨。`index.js` + `Procfile` で起動可能
 - **設定ファイル付き:** `render.yaml` / `railway.json` などのデプロイ設定ファイルを同梱
+
+---
+
+## 主な機能
+
+### 動画再生
+
+再生方式は `/api/playback/:mode/:videoId` に集約され、動画ページの初期描画と再生メニューの切り替えが同じロジックを使います。
+
+| メニュー名 | mode | 内容 |
+|---|---|---|
+| Googlevideo | `googlevideo` | 解決済みの direct stream URL を `<video>` で再生 |
+| Youtube-nocookie | `youtube-nocookie` | `youtube-nocookie.com` で埋め込み |
+| YoutubeEdu-Kahoot | `youtubeedu-kahoot` | `youtubeeducation.com` 埋め込み（パラメータは毎回 `edu/1.txt` から取得） |
+| YoutubeEdu-Scratch | `youtubeedu-scratch` | `youtubeeducation.com` 埋め込み（パラメータは毎回 `edu/2.txt` から取得） |
+| DL-Pro | `dl-pro` | direct stream URL を取得（`/360/:id` は互換別名） |
+| AceThinker | `acethinker` | AceThinker 内部 API から direct stream URL を取得 |
+| Freemake | `freemake` | Freemake 内部 API から direct stream URL を取得 |
+| Youtube-Pro | `youtube-pro` | 全方式を並列評価し、優先度順で最適なものを選択 |
+| Elixir-Network | `elixir-network` | 既存の Wisp（`/wisp`）を使い `/proxy/embed.html` 経由で再生 |
+
+- **ストリーム取得:** Min-Tube API / sia-dl / Invidious / Piped / Rapid / ai-fetch / AceThinker / Freemake をティア別に並列レース（`lib/stream-resolver.js`）。取得元ごとのサーキットブレーカー（`lib/provider-health.js`）付き。
+- **検証:** 採用前に Range リクエストで再生可能かを確認。失敗した URL は落とし、次の取得元へ進む。googlevideo が IP バインドで 403 の場合は `redirector.googlevideo.com` に差し替えて再検証する。
+- **分離音声:** 映像と音声が別トラックの場合は `separateAudio` / `audioUrl` を返し、クライアントが同期再生する。
+- **プロキシ:** 無料プロキシのリストを自動取得してローテーションし、死んだプロキシは direct 接続へ一度だけ再試行する。
+- **復旧:** 取得失敗やタイムアウト時はクライアント側で再取得し、プレイヤー内の切替ボタンから他の方式へフォールバックできる。
+
+### メタデータ・検索
+
+- InnerTube（`youtubei/v1`）直結の高速経路（`lib/yt-innertube.js`）と、従来経路のフォールバック。
+- TTL キャッシュ + single-flight（`lib/ttl-cache.js`）。
+- 検索の絞り込み（並び順 / 投稿時期 / 長さ / 種類）と、サーバ側の検索候補（`/api/suggest`）。
+- チャンネルアイコンのプレースホルダは外部依存なしで描画。
+
+### 配信・運用
+
+- `/healthz` が `status` と `commit`（`VERCEL_GIT_COMMIT_SHA` / `GITHUB_SHA`）を返し、デプロイ済みコミットを確認できる。
+- `/check-version` と `public/raw/version.json` によるバージョン確認。ホーム画面のバージョンバッジ（`#appVersion`）に `v1.1.0` を表示。
+- PWA（`manifest.json` / `sw.js`）対応。Service Worker のキャッシュ名は `min-wlyt-plus-v4`。
+
+詳細な設計は `docs/video-playback-design.md` と `docs/stream-fetch-design.md` を参照。
 
 ---
 
@@ -30,6 +73,26 @@ CG / YouTube web app.
 ### Railway
 
 [![Deploy on Railway](https://railway.app/button.svg)](https://railway.app/new/template?templateUrl=https://github.com/wl-unblock/MIN-wlyt-Plus)
+
+---
+
+## リリース手順
+
+1. バージョン記載箇所を揃える: `package.json`、`package-lock.json`（`version` と `packages[""] .version`）、`public/raw/version.json` の `min-wlyt-plus`、README の現行バージョンと更新履歴。
+2. `npm test` がすべて成功することを確認する。
+3. 変更をコミットして `main` に push する。続けてアノテーション付きタグ `v1.1.0` を作成して push する（`.workbuddy-ai/` など作業用フォルダは含めない）。
+
+```bash
+git add -A
+git commit -m "chore(release): v1.1.0"
+git tag -a v1.1.0 -m "v1.1.0"
+git push origin main
+git push origin v1.1.0
+```
+
+4. 自動デプロイ完了後、`/healthz` の `commit` がタグのコミットと一致することを確認する。`/version` が `{"min-wlyt-plus":"1.1.0", ...}` を返すことも確認する。
+
+既存タグは `1.0` / `1.05` / `1.08` / `1.4.9` 形式ですが、v1.1.0 以降は `v` 付き（`v1.1.0`）を推奨します。
 
 ---
 
@@ -55,13 +118,28 @@ node index.js
 ### 安定性・デプロイの補足
 
 - `npm ci` はコミット済みの `package-lock.json` に従って依存関係をインストールします。
-- `npm test` で、ランタイム指定・ヘルスチェック・PWAの配信パスに関する静的テストを実行できます。
+- `npm test` で、ランタイム指定・ヘルスチェック・PWAの配信パス・ストリーム取得・再生方式・メタデータ高速経路・バグ修正回帰テスト（計228件）を実行できます。
 - ホスティングのヘルスチェックには `/healthz` を指定してください。このエンドポイントは外部APIに依存せず、HTTP 200を返します。
 - Railwayの `railway.json` は従来のConfig-as-Code方式です。新規サービスでは使用できず、既存設定も2026年12月1日までに移行するよう案内されています。新規デプロイ前に[Railwayの現行設定ガイド](https://docs.railway.com/config-as-code/reference)を確認してください。
 
 ---
 
 ## 更新履歴(min-wlyt-plus)
+
+### ver1.1.0
+- リリースバージョンを 1.1.0 に統一（`package.json` / `package-lock.json` / `public/raw/version.json` の `min-wlyt-plus`）。
+- ホーム画面のバージョンバッジが現在の `version.json` 形式（`min-wlyt-plus` キー）を読めるように修正。Service Worker のキャッシュ名を `min-wlyt-plus-v4` に更新。
+- 動画再生方式を `/api/playback/:mode/:videoId` に集約（`lib/playback-modes.js`）。Googlevideo / Youtube-nocookie / YoutubeEdu-Kahoot / YoutubeEdu-Scratch / DL-Pro / Youtube-Pro / Elixir-Network に対応。
+- Youtube-Pro は全方式を並列評価して優先度順に最適なものを選択（全体締切 8000ms）。
+- ストリーム取得をレース化し、Invidious（45件）・Piped（19件）の保険経路を追加。分離音声トラックの同期再生に対応。
+- AceThinker / Freemake の内部 API を新しい取得元として追加。取得元ごとのサーキットブレーカーを追加。
+- ストリーム取得の射程をサーバレス向けに再設計：同一プロセス内の取得元関数を利用して自己 HTTP を廃止し、プロキシプールを共有。死んだプロキシは direct 接続へ一度だけ再試行（abort 済み signal を再利用しない）。
+- 採用前に Range リクエストで再生可能 URL を検証し、googlevideo の 403 は redirector に差し替えて再検証（`withGooglevideoRedirector`）。
+- 初期描画の direct URL フォールバック、`/download/:videoId` の直リンクダウンロード、`/api/stream-status` の取得元統計を追加。
+- `/games.json` のファイル名誤り、重複していた `/ai` ルート、`/get-other/:videoId`・`/check-version`・`/channel/:channelName` の 500 を修正。チャンネル名の HTML/JS エスケープ（XSS）を修正。
+- キャッシュ TTL を 10 分に修正、`fetchWithTimeout` を AbortController 方式に修正、タイマーの `unref()`、人間確認・`/img/:videoId`・`/api/inv/channel` のタイムアウトと入力検証を追加。
+- バグ修正の回帰テスト 18 件（`test/bugfix-regressions.test.js`）を追加。`npm test` は 228 件すべて成功。
+
 ### ver1.0.8
  - チャンネルアイコンが表示されない不具合を修正（検索結果の新しい形式 `lockupViewModel` に対応、従来経路の項目名を統一、トレンドが0件になる条件を修正、プレースホルダの外部依存を廃止）。
  - InnerTube で取れたアイコンを記憶し、ブロック時や従来経路でも使い回すようにした。

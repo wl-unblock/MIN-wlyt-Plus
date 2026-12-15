@@ -1,5 +1,5 @@
 // MIN-Tube-Pro Service Worker
-const CACHE_NAME = 'min-wlyt-plus-v3';
+const CACHE_NAME = 'min-wlyt-plus-v4';
 const PRECACHE = [
   '/youtube-pro',
   '/manifest.json',

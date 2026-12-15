@@ -4058,7 +4058,7 @@ app.get('/get-other/:videoId', async (req, res) => {
 });
 
 const parseVersion = (value) => {
-    // version.json は現在 { "min-wlyt-plus": "1.0.1", "min-tube-pro": "1.4.8" } 形式。
+    // version.json は現在 { "min-wlyt-plus": "1.1.0", "min-tube-pro": "1.4.8" } 形式。
     // 旧形式の { "version": "1.4.8" } も受け付けられるよう両方を見る。
     const raw = typeof value === 'string'
         ? value
