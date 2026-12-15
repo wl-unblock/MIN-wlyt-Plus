@@ -146,6 +146,42 @@ test('保存済み playbackMode があっても初期再生は direct stream URL
   assert.doesNotMatch(html, /changeServer\(savedMode/, '保存モードによる自動 changeServer を残さない');
 });
 
+test('動画サーバーメニューは共通の再生 API を呼ぶ', async () => {
+  const html = await (await get(`/video/${VIDEO_ID}`)).text();
+  const modes = [
+    'youtube-nocookie',
+    'dl-pro',
+    'youtubeedu-kahoot',
+    'youtubeedu-scratch',
+    'youtube-pro',
+    'elixir-network',
+  ];
+  for (const mode of modes) {
+    assert.ok(
+      html.includes(`/api/playback/${mode}/${VIDEO_ID}`),
+      `${mode} は共通再生 API を使う`
+    );
+  }
+  assert.doesNotMatch(html, /\/api\/playback\/[a-z-]+\/[^'"`]*edu\/3\.txt/, '旧 Kahoot パラメータ参照は残らない');
+  assert.match(html, /option\.type === 'video'/, '戻り値の type で video / iframe を選ぶ');
+});
+
+test('共通再生 API は埋め込み方式を type=iframe で返す', async () => {
+  const nocookieRes = await get(`/api/playback/youtube-nocookie/${VIDEO_ID}`);
+  assert.equal(nocookieRes.status, 200);
+  const nocookie = await nocookieRes.json();
+  assert.equal(nocookie.mode, 'youtube-nocookie');
+  assert.equal(nocookie.type, 'iframe');
+  assert.match(nocookie.url, /youtube-nocookie\.com\/embed\//);
+
+  const elixirRes = await get(`/api/playback/elixir-network/${VIDEO_ID}`);
+  assert.equal(elixirRes.status, 200);
+  const elixir = await elixirRes.json();
+  assert.equal(elixir.mode, 'elixir-network');
+  assert.equal(elixir.type, 'iframe');
+  assert.match(elixir.url, /\/proxy\/embed\.html#https:\/\/www\.youtube-nocookie\.com\/embed\//);
+});
+
 test('タイトルに引用符や </script> が入ってもページの JS が壊れない', async () => {
   const html = await (await get(`/video/${VIDEO_ID}`)).text();
   const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]);

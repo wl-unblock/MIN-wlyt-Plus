@@ -7,6 +7,13 @@ const cookieParser = require("cookie-parser");
 const https = require("https");
 const fs = require('fs');
 const { StreamResolver, normalizeInvidiousVideo, INVIDIOUS_BASES } = require("./lib/stream-resolver");
+const {
+  buildNocookieUrl,
+  buildElixirUrl,
+  playbackTypeOf,
+  fetchEduEmbedUrl,
+  selectBestPlayback,
+} = require("./lib/playback-modes");
 const { YtMetadata, textOf } = require("./lib/yt-innertube");
 const { buildSearchParams, filtersFromQuery } = require("./lib/search-filters");
 const { createProxiedFetch, proxiesFromEnv, parseProxyList } = require("./lib/proxy-tunnel");
@@ -534,6 +541,68 @@ const streamLocalHandlers = {
   'ai-fetch': fetchAiFetchData,
   'invidious': fetchInvidiousData,
 };
+
+// --- 動画サーバー（再生モード）の共通解決 ---
+// すべてのルートはここを通る。自己 HTTP は呼ばず、StreamResolver / 共通モジュールを直接使う。
+async function resolveGooglevideoPlayback(videoId) {
+  const resolved = await streamResolver.resolve(videoId, {
+    apiList: await resolveApiList(),
+    localHandlers: streamLocalHandlers,
+  });
+  const data = (resolved && resolved.data) || {};
+  const url = data.stream_url || '';
+  if (!isDirectStreamUrl(url)) throw new Error('googlevideo stream URL was not resolved');
+  const result = { url: String(url).trim() };
+  if (data.separateAudio && data.audioUrl) {
+    result.audioUrl = data.audioUrl;
+    result.separateAudio = true;
+  }
+  return result;
+}
+
+function playbackBaseUrl(req) {
+  const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+  return `${protocol}://${req.get('host')}`;
+}
+
+function playbackOption(mode, source, value) {
+  const data = value && typeof value === 'object' ? value : { url: value };
+  const url = String(data.url || '').trim();
+  if (!url) return null;
+  return {
+    mode,
+    source,
+    url,
+    type: playbackTypeOf(url),
+    ...(data.audioUrl ? { audioUrl: data.audioUrl, separateAudio: true } : {}),
+  };
+}
+
+async function resolvePlaybackOption(mode, videoId, baseUrl) {
+  switch (mode) {
+    case 'googlevideo':
+      return playbackOption(mode, 'stream-resolver', await resolveGooglevideoPlayback(videoId));
+    case 'dl-pro':
+      return playbackOption(mode, 'getlate.dev', await streamResolver.getLateUrl(videoId));
+    case 'youtube-nocookie':
+      return playbackOption(mode, 'youtube-nocookie', buildNocookieUrl(videoId));
+    case 'youtubeedu-kahoot':
+      return playbackOption(mode, 'edu/1.txt', await fetchEduEmbedUrl('kahoot', videoId, { fetchImpl: fetch }));
+    case 'youtubeedu-scratch':
+      return playbackOption(mode, 'edu/2.txt', await fetchEduEmbedUrl('scratch', videoId, { fetchImpl: fetch }));
+    case 'elixir-network':
+      return playbackOption(mode, 'wisp', buildElixirUrl(videoId, baseUrl));
+    case 'youtube-pro':
+      return selectBestPlayback(videoId, {
+        baseUrl,
+        fetchImpl: fetch,
+        resolveGooglevideo: () => resolveGooglevideoPlayback(videoId).catch(() => ''),
+        resolveDlPro: () => streamResolver.getLateUrl(videoId).catch(() => ''),
+      });
+    default:
+      return null;
+  }
+}
 
 /**
  * ショート判定。IP BAN 環境では www.youtube.com への直接接続が届かないため
@@ -1379,46 +1448,8 @@ const isEmbedUrl = (url) => typeof url === "string" && url.includes("embed");
 const isDirectStreamUrl = (url) =>
   typeof url === "string" && url.trim() !== "" && url !== "youtube-nocookie" && !isEmbedUrl(url);
 
-/**
- * 動画サーバー（再生モード）ごとの URL を引く。
- * 取得できなかった場合は null を返し、呼び出し側で googlevideo にフォールバックする。
- */
-async function resolveModeUrl(mode, videoId, baseUrl) {
-  switch (mode) {
-    case "DL-Pro":
-      try {
-        return { url: await streamResolver.getLateUrl(videoId), type: "video" };
-      } catch (e) {
-        return null;
-      }
-    case "YoutubeEdu-Kahoot":
-      try {
-        const res = await fetchWithTimeout("https://raw.githubusercontent.com/wista-api-project/auto/refs/heads/main/edu/3.txt", {}, 2500);
-        if (!res.ok) return null;
-        const params = (await res.text()).trim();
-        return { url: `https://www.youtubeeducation.com/embed/${videoId}${params}`, type: "iframe" };
-      } catch (e) {
-        return null;
-      }
-    case "YoutubeEdu-Scratch":
-      try {
-        const res = await fetchWithTimeout("https://raw.githubusercontent.com/wista-api-project/auto/refs/heads/main/edu/2.txt", {}, 2500);
-        if (!res.ok) return null;
-        const config = await res.json();
-        return { url: `https://www.youtubeeducation.com/embed/${videoId}${config.params}`, type: "iframe" };
-      } catch (e) {
-        return null;
-      }
-    case "youtube-nocookie":
-      return { url: `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1`, type: "iframe" };
-    case "Youtube-Pro":
-      return { url: `${baseUrl}/pro-stream/${videoId}`, type: "iframe" };
-    case "Elixir-Network":
-      return { url: `${baseUrl}/proxy/embed.html#https://www.youtube-nocookie.com/embed/${videoId}`, type: "iframe" };
-    default:
-      return null;
-  }
-}
+// 動画サーバーごとの URL 生成は lib/playback-modes.js に集約した。
+// 古い resolveModeUrl は削除し、/api/playback/* と各互換ルートが共通実装を呼ぶ。
 
 /**
  * プレイヤー HTML をサーバー側で組み立てる（旧・最速バージョンの復元）。
@@ -1858,12 +1889,12 @@ const renderedMode = playerState.mode;
                     </button>
                     <div id="serverMenu" class="server-menu">
                         <div class="server-option active" onclick="changeServer('googlevideo', '', event)">Googlevideo</div>
-                        <div class="server-option" onclick="changeServer('youtube-nocookie', '/nocookie/${safeId}', event)">Youtube-nocookie</div>
-                        <div class="server-option" onclick="changeServer('DL-Pro', '/360/${safeId}', event)">DL-Pro</div>
-                        <div class="server-option" onclick="changeServer('YoutubeEdu-Kahoot', '/kahoot-edu/${safeId}', event)">YoutubeEdu-Kahoot</div>
-                        <div class="server-option" onclick="changeServer('YoutubeEdu-Scratch', '/scratch-edu/${safeId}', event)">YoutubeEdu-Scratch</div>
-                        <div class="server-option" onclick="changeServer('Youtube-Pro', '/pro-stream/${safeId}', event)">Youtube-Pro</div>
-                        <div class="server-option" onclick="changeServer('Elixir-Network', '/stream-network/${safeId}', event)">Elixir-Network</div>
+                        <div class="server-option" onclick="changeServer('youtube-nocookie', '/api/playback/youtube-nocookie/${safeId}', event)">Youtube-nocookie</div>
+                        <div class="server-option" onclick="changeServer('DL-Pro', '/api/playback/dl-pro/${safeId}', event)">DL-Pro</div>
+                        <div class="server-option" onclick="changeServer('YoutubeEdu-Kahoot', '/api/playback/youtubeedu-kahoot/${safeId}', event)">YoutubeEdu-Kahoot</div>
+                        <div class="server-option" onclick="changeServer('YoutubeEdu-Scratch', '/api/playback/youtubeedu-scratch/${safeId}', event)">YoutubeEdu-Scratch</div>
+                        <div class="server-option" onclick="changeServer('Youtube-Pro', '/api/playback/youtube-pro/${safeId}', event)">Youtube-Pro</div>
+                        <div class="server-option" onclick="changeServer('Elixir-Network', '/api/playback/elixir-network/${safeId}', event)">Elixir-Network</div>
                     </div>
                 </div>
             </div>
@@ -2006,22 +2037,38 @@ const renderedMode = playerState.mode;
 
         try {
             let newUrl = '';
+            let isDirect = false;
+            let separateAudioUrl = '';
             if (serverName === 'googlevideo') {
                 const STREAM_URL = ${jsString(videoData.stream_url || "")};
                 const AUDIO_URL = ${jsString(videoData.separateAudio ? videoData.audioUrl || "" : "")};
                 const VIDEO_ID = ${jsString(videoId)};
-                newUrl = STREAM_URL === "youtube-nocookie" ? \`https://www.youtube-nocookie.com/embed/\${VIDEO_ID}?autoplay=1\` : STREAM_URL;
-            } else if (serverName === 'Youtube-Pro') {
-                newUrl = endpointPath;
+                if (STREAM_URL && STREAM_URL !== "youtube-nocookie") {
+                    newUrl = STREAM_URL;
+                    isDirect = true;
+                    separateAudioUrl = AUDIO_URL;
+                } else {
+                    newUrl = \`https://www.youtube-nocookie.com/embed/\${VIDEO_ID}?autoplay=1\`;
+                }
             } else {
-                const res = await fetch(endpointPath);
+                const res = await fetch(endpointPath, { cache: 'no-store' });
                 if (!res.ok) throw new Error("サーバーエラー");
-                newUrl = await res.text();
+                const contentType = res.headers.get('content-type') || '';
+                if (contentType.includes('application/json')) {
+                    const option = await res.json();
+                    if (!option || !option.url) throw new Error("再生URLが取得できませんでした");
+                    newUrl = option.url;
+                    isDirect = option.type === 'video';
+                    separateAudioUrl = option.separateAudio && option.audioUrl ? option.audioUrl : '';
+                } else {
+                    newUrl = (await res.text()).trim();
+                    isDirect = !!newUrl && !newUrl.includes('embed') && newUrl !== 'youtube-nocookie';
+                }
             }
 
             const playerContainer = document.getElementById('playerWrapper');
-            const forceIframe = ['YoutubeEdu-Kahoot', 'YoutubeEdu-Scratch', 'Youtube-Pro', 'youtube-nocookie', 'Elixir-Network'].includes(serverName);
-            const isIframe = forceIframe || newUrl.includes('embed');
+            // 方式名ではなく、解決結果の type で video / iframe を決める。
+            const isIframe = !isDirect;
 
             let playerHtml = '';
             if (isIframe) {
@@ -2033,14 +2080,14 @@ const renderedMode = playerState.mode;
             playerContainer.innerHTML = playerHtml;
             const newVideo = document.getElementById('mainPlayer');
             if (newVideo) { 
-                if (serverName === 'googlevideo' && AUDIO_URL && !isIframe) {
-                    newVideo.dataset.audioSrc = AUDIO_URL;
+                if (separateAudioUrl && !isIframe) {
+                    newVideo.dataset.audioSrc = separateAudioUrl;
                     attachSeparateAudio(newVideo);
                 }
                 newVideo.load(); 
                 newVideo.play().catch(e => console.log("Auto")); 
 
-                if (serverName === 'googlevideo' && !window.googlevideoReloaded) {
+                if (isDirect && serverName === 'googlevideo' && !window.googlevideoReloaded) {
                     window.googlevideoReloaded = true;
                     setTimeout(() => {
                         const vid = document.getElementById('mainPlayer');
@@ -2327,57 +2374,58 @@ app.get('/streams', (req, res) => {
     const cacheData = Object.fromEntries(videoCache);
     res.json(cacheData);
 });
-app.get('/360/:videoId', async (req, res) => {
-    const { videoId } = req.params;
-    const cachedItem = videoCache.get(videoId);
-    if (cachedItem && cachedItem.expiry > Date.now()) {
-        return res.type('text/plain').send(cachedItem.url);
+// --- 再生方式の共通 JSON API ---
+// 新しいクライアントは JSON の { url, type, source } を受け取り、
+// type=video なら <video>、type=iframe なら <iframe> を組み立てる。
+const PLAYBACK_MODES = new Set([
+  'googlevideo',
+  'youtube-nocookie',
+  'youtubeedu-kahoot',
+  'youtubeedu-scratch',
+  'dl-pro',
+  'youtube-pro',
+  'elixir-network',
+]);
+
+app.get('/api/playback/:mode/:videoId', async (req, res) => {
+  const { mode, videoId } = req.params;
+  if (!PLAYBACK_MODES.has(mode)) {
+    return res.status(400).json({ error: 'unknown playback mode', mode });
+  }
+  try {
+    const option = await resolvePlaybackOption(mode, videoId, playbackBaseUrl(req));
+    if (!option) return res.status(502).json({ error: 'playback URL unavailable', mode, videoId });
+    res.set('Cache-Control', 'no-store');
+    return res.json(option);
+  } catch (error) {
+    if (!res.destroyed) {
+      return res.status(502).json({ error: error.message || 'playback URL resolution failed', mode, videoId });
     }
-
-    try {
-        const finalUrl = await streamResolver.getLateUrl(videoId);
-        videoCache.set(videoId, { url: finalUrl, expiry: Date.now() + 60000 });
-        return res.type('text/plain').send(finalUrl);
-    } catch (error) {
-        console.error('Error resolving /360 stream:', error);
-        return res.status(500).send('Internal Server Error');
-    }
+  }
 });
 
-app.get('/scratch-edu/:id', async (req, res) => {
-  const id = req.params.id;
+// 旧エンドポイント互換。URL だけを text/plain で返す。
+async function sendLegacyPlayback(mode, req, res, idParam = 'videoId') {
+  try {
+    const videoId = req.params[idParam];
+    const option = await resolvePlaybackOption(mode, videoId, playbackBaseUrl(req));
+    if (!option) return res.status(502).type('text/plain').send('');
+    res.set('Cache-Control', 'no-store');
+    return res.type('text/plain; charset=utf-8').send(option.url);
+  } catch (error) {
+    if (!res.destroyed) res.status(502).type('text/plain').send('');
+  }
+}
 
-  const configUrl = 'https://raw.githubusercontent.com/wista-api-project/auto/refs/heads/main/edu/2.txt';
-  const configRes = await fetch(configUrl);
-  const configJson = await configRes.json();
-  const params = configJson.params; 
+// DL-Pro は getlate.dev から direct stream URL を引く専用方式。
+// /360 は既存互換の別名として残す。
+app.get('/360/:videoId', (req, res) => sendLegacyPlayback('dl-pro', req, res));
+app.get('/dl-pro/:videoId', (req, res) => sendLegacyPlayback('dl-pro', req, res));
 
-  const url = `https://www.youtubeeducation.com/embed/${id}${params}`;
-  res.set('Content-Type', 'text/plain; charset=utf-8');
-  res.send(url);
-});
-
-
-app.get('/kahoot-edu/:id', async (req, res) => {
-  const id = req.params.id;
-
-  const paramUrl = 'https://raw.githubusercontent.com/wista-api-project/auto/refs/heads/main/edu/3.txt';
-  const response = await fetch(paramUrl);
-  const params = await response.text(); 
-
-  const url = `https://www.youtubeeducation.com/embed/${id}${params}`;
-
-  res.set('Content-Type', 'text/plain; charset=utf-8');
-  res.send(url);
-});
-
-
-app.get('/nocookie/:id', (req, res) => {
-  const id = req.params.id;
-  const url = `https://www.youtube-nocookie.com/embed/${id}?autoplay=1`;
-  res.set('Content-Type', 'text/plain; charset=utf-8');
-  res.send(url);
-});
+// 教育用パラメータは毎回取得する。1.txt = Kahoot、2.txt = Scratch。
+app.get('/scratch-edu/:id', (req, res) => sendLegacyPlayback('youtubeedu-scratch', req, res, 'id'));
+app.get('/kahoot-edu/:id', (req, res) => sendLegacyPlayback('youtubeedu-kahoot', req, res, 'id'));
+app.get('/nocookie/:id', (req, res) => sendLegacyPlayback('youtube-nocookie', req, res, 'id'));
 
 app.get('/pro-stream/:videoId', (req, res) => {
   const videoId = req.params.videoId;
@@ -3427,14 +3475,12 @@ app.get("/img/:videoId", (req, res) => {
     });
 });
 
-app.get('/stream-network/:videoId', (req, res) => {
-    const videoId = req.params.videoId;
-    const host = req.get('host');
-    const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'http';
-    const baseUrl = `${protocol}://${host}`;
-    const responseText = `${baseUrl}/proxy/embed.html#https://www.youtube-nocookie.com/embed/${videoId}`;
-    res.send(responseText);
-});
+// Elixir-Network は既存の Wisp (/wisp) を使う /proxy/embed.html をそのまま利用する。
+app.get('/stream-network/:videoId', (req, res) => sendLegacyPlayback('elixir-network', req, res));
+app.get('/elixir-network/:videoId', (req, res) => sendLegacyPlayback('elixir-network', req, res));
+
+// Youtube-Pro の text/plain 版。JSON API を使わない古いクライアント向け。
+app.get('/youtube-pro/:videoId', (req, res) => sendLegacyPlayback('youtube-pro', req, res));
 
 app.get("/abyss.png", (req, res) => {
   const filePath = path.join(__dirname, "img", "abyss.png");

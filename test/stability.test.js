@@ -186,6 +186,20 @@ test('安定 Invidious インスタンスが直接URL取得元として配線さ
   assert.match(resolver, /index === 0 \? 'invidious'/, 'レースに Invidious 取得元が含まれる');
 });
 
+test('再生モードは共通モジュールと JSON API に集約されている', () => {
+  const root = read('index.js');
+  const modes = read('lib/playback-modes.js');
+
+  assert.match(root, /app\.get\('\/api\/playback\/:mode\/:videoId'/, '共通再生 API を登録');
+  assert.match(root, /resolvePlaybackOption\(mode, videoId, playbackBaseUrl\(req\)\)/, 'ルートは共通解決を使う');
+  assert.doesNotMatch(root, /edu\/3\.txt/, '旧 Kahoot パラメータ URL を残さない');
+  assert.match(modes, /\/edu\/1\.txt/, 'Kahoot は 1.txt');
+  assert.match(modes, /\/edu\/2\.txt/, 'Scratch は 2.txt');
+  assert.match(modes, /cache: 'no-store'/, 'パラメータは毎回取得する');
+  assert.match(modes, /selectBestPlayback/, 'Youtube-Pro は全方式を評価する');
+  assert.match(root, /type: playbackTypeOf\(url\)/, 'video / iframe を URL から判定する');
+});
+
 test('service worker only precaches valid app-shell paths', () => {
   const match = serviceWorker.match(/const PRECACHE = (\[[\s\S]*?\]);/);
   assert.ok(match, 'PRECACHE list should be present');
