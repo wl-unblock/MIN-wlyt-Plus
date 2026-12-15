@@ -72,8 +72,13 @@ app.use(express.static(path.join(__dirname, "public")));
 app.use(cookieParser());
 
 // Lightweight endpoint for hosting-platform health checks; it does not depend on upstream APIs.
+// commit を返すことで、push 後の自動デプロイがどのコードかを確認できる。
 app.get("/healthz", (_req, res) => {
-  res.status(200).json({ status: "ok" });
+  res.status(200).json({
+    status: "ok",
+    commit: process.env.VERCEL_GIT_COMMIT_SHA || process.env.GITHUB_SHA || "",
+    now: Date.now(),
+  });
 });
 
 /**
@@ -360,6 +365,7 @@ async function fetchWithAbort(url, options = {}, timeout = 3500, read = async (r
 function abortOnResponseClose(res) {
   const controller = new AbortController();
   const abortIfDisconnected = () => {
+    controller.signal.clientDisconnect = true;
     if (!res.writableEnded) controller.abort();
   };
   res.on('close', abortIfDisconnected);
@@ -405,7 +411,11 @@ const streamFetchPool = createProxiedFetch({
   rejectUnauthorized: process.env.YT_META_TLS_REJECT !== "0",
 });
 // プロキシが死んでいても direct が通る環境では、同じリクエストを直接接続で再試行する。
-const streamFetch = createDirectFallbackFetch(streamFetchPool, { directFetchImpl: fetch });
+// 遅いプロキシで呼び出し側の signal が abort 済みでも、新しい signal で再試行する。
+const streamFetch = createDirectFallbackFetch(streamFetchPool, {
+  directFetchImpl: fetch,
+  retryTimeout: 6000,
+});
 
 // 取得した direct URL が本当に再生可能か（403 の stale URL でないか）を Range で検証する。
 // Min-Tube API が返す googlevideo URL は生成元の IP に紐づき、こちらから 403 になることがある。

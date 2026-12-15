@@ -71,6 +71,9 @@
    - 映像と音声が別トラックの場合は両方を並列検証する。検証で落ちた取得元は失敗扱いになり、次の取得元へ進む。
    - 全体締切は 12000ms、取得元タイムアウトは 5000ms。
    - `streamFetch` は死んだプロキシで失敗した場合、同じリクエストを direct 接続で1回再試行する（`createDirectFallbackFetch`）。
+   - プロキシが「CONNECT を受け付けるが応答しない」場合、`fetchWithAbort()` がタイムアウトで `signal` を abort してからフォールバックに到達する。abort 済みの signal を再利用すると `The user aborted a request.` になるため、direct 再試行では signal を捨てて新しい `AbortController`（`retryTimeout: 6000`）を作る。レース敗者 (`streamRaceCancel`) とクライアント切断 (`clientDisconnect`) は再試行しない。
+   - `youtube-pro` は全候補を並列に走らせつつ全体締切 8000ms で応答を返す。遅い取得元が残っていても Vercel の関数タイムアウト前に、その時点で得られた中で優先度の高い方式を採用する。
+   - `/healthz` は `VERCEL_GIT_COMMIT_SHA` を `commit` として返す。push 後の自動デプロイがどのコミットを配信しているか確認できる。
    - googlevideo URL が IP バインドで 403 のときは、ホストを `redirector.googlevideo.com` に差し替えて再検証し、再生できた場合だけその URL を採用する（`withGooglevideoRedirector()`）。
    - 初期描画が一時的に失敗してプレースホルダになった場合、クライアントが `/api/playback/googlevideo/:id` を再取得して `<video>` を差し込む。
 
@@ -99,3 +102,9 @@ npm test
 - `GET /api/playback/acethinker/dQw4w9WgXcQ` → 上流 URL の状態により 502（検証失敗）または 200（検証成功）を確認
 - `GET /download/dQw4w9WgXcQ` → 200 / `video/mp4` / `Content-Disposition: attachment` / 先頭チャンク受信確認
 - `GET /api/stream-status` → 200 / 取得元統計とヘルス情報を返却
+
+デッドプロキシ再現検証（2026-12-15）:
+- `YT_META_PROXY=http://127.0.0.1:18081`（CONNECT を受け付けるが応答しないプロキシ）でアプリを起動。
+- 修正前は `/api/playback/freemake/:id` と `/api/playback/acethinker/:id` が 502 `The user aborted a request.` だった。
+- 修正後は同条件で `googlevideo` / `dl-pro` / `youtube-nocookie` / `youtubeedu-kahoot` / `youtubeedu-scratch` / `acethinker` / `freemake` / `youtube-pro` / `elixir-network` の9方式すべてが 200 を返却。
+- `test/proxy-tunnel.test.js` に「abort 済み signal を再利用せず新しい signal で direct 再試行する」回帰テストを追加。

@@ -370,6 +370,28 @@ test('プロキシ失敗時は direct fetch にフォールバックする', asy
   assert.strictEqual(directCalls[0].init.agent, undefined, 'direct 再試行にはプロキシ agent を渡さない');
 });
 
+test('タイムアウトで abort 済みの signal でも direct 再試行は新しい signal を使う', async () => {
+  const seen = [];
+  const primary = async () => { throw new Error('proxy timeout'); };
+  primary.pool = { direct: false };
+  const fallback = createDirectFallbackFetch(primary, {
+    retryTimeout: 100,
+    directFetchImpl: async (_url, init) => {
+      seen.push(init.signal);
+      return { ok: true, status: 200, text: async () => 'fresh' };
+    },
+  });
+
+  const controller = new AbortController();
+  controller.abort(); // fetchWithAbort() がタイムアウトで abort した状態を再現
+  const res = await fallback('https://stream.example/video', { signal: controller.signal });
+  assert.strictEqual(res.status, 200);
+  assert.strictEqual(await res.text(), 'fresh');
+  assert.strictEqual(seen.length, 1);
+  assert.notStrictEqual(seen[0], controller.signal, 'abort 済みの signal を再利用しない');
+  assert.strictEqual(seen[0].aborted, false, 'direct 再試行用の signal は生きている');
+});
+
 test('レース中断と direct pool では再試行しない', async () => {
   let directCalls = 0;
   const directFetchImpl = async () => { directCalls += 1; return { ok: true, status: 200 }; };
