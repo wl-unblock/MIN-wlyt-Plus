@@ -177,11 +177,13 @@ test('安定 Invidious インスタンスが直接URL取得元として配線さ
   const resolver = read('lib/stream-resolver.js');
   const root = read('index.js');
 
-  assert.match(root, /https:\/\/yt\.chocolatemoo53\.com/, '既定の Invidious インスタンスを持つ');
+  assert.match(resolver, /INVIDIOUS_BASES\s*=\s*\[/, 'インスタンス一覧がコード内に固定されている');
+  assert.match(resolver, /https:\/\/yt\.chocolatemoo53\.com/, '最も安定しているインスタンスを先頭に置く');
+  assert.doesNotMatch(root, /INVIDIOUS_API_BASE/, 'Invidious 用の環境変数は使わない');
   assert.match(root, /'invidious': fetchInvidiousData/, 'ローカル取得元として登録されている');
   assert.match(root, /api\/v1\/videos\//, 'Invidious の動画 API を叩く');
   assert.match(resolver, /normalizeInvidiousVideo/, 'adaptiveFormats を共通形式へ正規化する');
-  assert.match(resolver, /name: 'invidious'/, 'レースに Invidious 取得元が含まれる');
+  assert.match(resolver, /index === 0 \? 'invidious'/, 'レースに Invidious 取得元が含まれる');
 });
 
 test('service worker only precaches valid app-shell paths', () => {

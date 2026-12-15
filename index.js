@@ -6,7 +6,7 @@ const fetch = require("node-fetch");
 const cookieParser = require("cookie-parser");
 const https = require("https");
 const fs = require('fs');
-const { StreamResolver, normalizeInvidiousVideo } = require("./lib/stream-resolver");
+const { StreamResolver, normalizeInvidiousVideo, INVIDIOUS_BASES } = require("./lib/stream-resolver");
 const { YtMetadata, textOf } = require("./lib/yt-innertube");
 const { buildSearchParams, filtersFromQuery } = require("./lib/search-filters");
 const { createProxiedFetch, proxiesFromEnv, parseProxyList } = require("./lib/proxy-tunnel");
@@ -30,8 +30,6 @@ app.set("view engine", "ejs");
 const API_HEALTH_CHECKER = process.env.MIN_TUBE_API_LIST
   || "https://raw.githubusercontent.com/Minotaur-ZAOU/test/refs/heads/main/min-tube-api.json";
 const TEMP_API_LIST = API_HEALTH_CHECKER;
-// ストリーム取得の保険として使う安定 Invidious インスタンス。
-const INVIDIOUS_API_BASE = (process.env.INVIDIOUS_API_BASE || "https://yt.chocolatemoo53.com").replace(/\/+$/, "");
 const RAPID_API_HOST = 'ytstream-download-youtube-videos.p.rapidapi.com';
 const videoCache = new Map();
 const userAgents = [
@@ -387,12 +385,7 @@ const streamFetch = createProxiedFetch({
   tunnelTimeout: 10000,
   rejectUnauthorized: process.env.YT_META_TLS_REJECT !== "0",
 });
-const streamResolver = new StreamResolver({
-  fetchImpl: streamFetch,
-  timeout: 4000,
-  deadline: 6000,
-  invidiousBase: INVIDIOUS_API_BASE,
-});
+const streamResolver = new StreamResolver({ fetchImpl: streamFetch, timeout: 4000, deadline: 6000 });
 
 // 取得元ごとの本体。HTTPルートと StreamResolver のローカル取得元の両方から使う。
 // signal は呼び出し側（レースの勝者決定 or クライアント切断）から渡す。
@@ -521,8 +514,8 @@ async function fetchAiFetchData(videoId, signal) {
 
 // Invidious /api/v1/videos から直接 googlevideo URL を引く保険経路。
 // formatStreams が空のインスタンスでも adaptiveFormats から URL を取り出せるように正規化する。
-async function fetchInvidiousData(videoId, signal) {
-  const url = `${INVIDIOUS_API_BASE}/api/v1/videos/${encodeURIComponent(videoId)}`;
+async function fetchInvidiousData(videoId, signal, base = INVIDIOUS_BASES[0]) {
+  const url = `${base}/api/v1/videos/${encodeURIComponent(videoId)}`;
   const data = await fetchWithAbort(url, { ...(signal ? { signal } : {}) }, 3000, async (response) => {
     if (!response.ok) throw new Error(`Invidious HTTP ${response.status}`);
     return response.json();

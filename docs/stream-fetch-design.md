@@ -33,8 +33,8 @@
    - レースで負けた取得元の中断（AbortError）はプロキシの故障として数えない。これにより、勝つたびに別プロキシが冷却されて使えるプロキシが枯れる問題を防ぐ。
 
 3. **Invidious 保険経路**
-   - 既定インスタンスは `https://yt.chocolatemoo53.com/`。
-   - 主系（Min-Tube API / sia-dl）が 300ms 以内に答えれば発射しない。主系が失敗した場合、`/api/v1/videos/:id` の `formatStreams` または `adaptiveFormats` から直接 `googlevideo.com` URL を取り出す。
+- インスタンス一覧は `lib/stream-resolver.js` の `INVIDIOUS_BASES` にコード内固定（環境変数なし）。先頭は `https://yt.chocolatemoo53.com/`、2番目は実応答確認済みの `https://invidious.ducks.party/`、以降は既存 `all_instance.txt` 由来の候補を計45件格納。
+- 主系（Min-Tube API / sia-dl）が 300ms 以内に答えれば発射しない。主系が失敗した場合、各インスタンスを50msずつずらして発射し、`/api/v1/videos/:id` の `formatStreams` または `adaptiveFormats` から直接 `googlevideo.com` URL を取り出す。
    - `formatStreams` が空で映像と音声が別トラックの場合、`separateAudio` と `audioUrl` を返し、クライアント側で `<video>` と音声を同期再生する。
    - 実確認例（2026-12-15）: `dQw4w9WgXcQ` で `streamHost` / `audioHost` ともに `*.googlevideo.com` を取得。
 
@@ -45,7 +45,7 @@
 ## 環境変数
 
 - 既存の `YT_META_PROXY` / `YT_META_PROXY_AUTO` / `YT_META_PROXY_SOURCES` / `YT_META_TLS_REJECT` をそのままストリームにも利用する。
-- `INVIDIOUS_API_BASE` で Invidious インスタンスを差し替えられる。既定値は `https://yt.chocolatemoo53.com/`。
+- Invidious インスタンスは環境変数で受け取らず、`INVIDIOUS_BASES` に固定する。
 
 ## 検証
 

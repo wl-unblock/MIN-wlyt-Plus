@@ -3,7 +3,7 @@
 const test = require('node:test');
 const { afterEach } = require('node:test');
 const assert = require('node:assert/strict');
-const { StreamResolver, TIER, normalizeInvidiousVideo } = require('../lib/stream-resolver');
+const { StreamResolver, TIER, INVIDIOUS_BASES, normalizeInvidiousVideo } = require('../lib/stream-resolver');
 
 /**
  * 取得元ごとの応答時間モデル（index.js の履歴から実際のホップ数を数えて想定した値）。
@@ -423,13 +423,19 @@ test('Invidious の muxed format があれば音声の別トラックを使わ�
   assert.equal(normalized.separateAudio, false);
 });
 
-test('Invidious 取得元は安定インスタンスを 300ms ヘッジで使う', () => {
+test('Invidious は多数のインスタンスを段差付きでレースに登録する', () => {
   const resolver = new StreamResolver({ fetchImpl: async () => { throw new Error('unused'); } });
   const providers = resolver.providers('dQw4w9WgXcQ', { baseUrl: BASE });
-  const invidious = providers.find((provider) => provider.name === 'invidious');
+  const invidious = providers.filter((provider) => provider.tier === TIER.INVIDIOUS);
 
-  assert.ok(invidious, 'Invidious が取得元に登録されている');
-  assert.equal(invidious.url, 'https://yt.chocolatemoo53.com/api/v1/videos/dQw4w9WgXcQ');
-  assert.equal(invidious.tier, TIER.INVIDIOUS);
-  assert.equal(invidious.delay, 300);
+  assert.ok(INVIDIOUS_BASES.length >= 30, '多数のインスタンスを固定で持つ');
+  assert.equal(invidious.length, INVIDIOUS_BASES.length, '全インスタンスが取得元として登録される');
+  assert.equal(invidious[0].name, 'invidious', '最優先インスタンスは名前も固定');
+  assert.equal(invidious[0].url, 'https://yt.chocolatemoo53.com/api/v1/videos/dQw4w9WgXcQ');
+  assert.equal(invidious[0].delay, 300);
+  assert.equal(invidious[1].delay, 350, '次のインスタンスは 50ms 後に発射');
+  assert.ok(
+    invidious.every((provider) => provider.url.startsWith('https://')),
+    'https のインスタンスだけを登録する'
+  );
 });
