@@ -5,9 +5,12 @@
 | ファイル | 役割 |
 |---|---|
 | `index.js` | ストリーム取得元の実体を関数化。`StreamResolver` へローカル取得元として渡す。ストリーム用 fetch はメタデータと同じプロキシプールを使用。検索(Wista)のみ直接 fetch を維持。Invidious 取得元を追加。 |
-| `lib/stream-resolver.js` | 取得元に `run`（同一プロセス関数）を追加。HTTP の取得元と同じティア／ヘッジ／中断／キャッシュのレースに載せる。`normalizeInvidiousVideo()` で `adaptiveFormats` から直接 URL を抽出。 |
+| `lib/stream-resolver.js` | 取得元に `run`（同一プロセス関数）を追加。HTTP の取得元と同じティア／ヘッジ／中断／キャッシュのレースに載せる。`normalizeInvidiousVideo()` / `normalizePipedVideo()` / `normalizeAceThinkerVideo()` / `normalizeFreemakeVideo()` で直接 URL を抽出。 |
+| `lib/provider-health.js` | 取得元ごとのサーキットブレーカー（10分以内5回失敗で30分ブロック）。 |
+| `lib/playback-modes.js` | 再生モードごとの URL 生成、edu パラメータの毎回取得＋失敗時フォールバック、Youtube-Pro の優先度選択。 |
 | `lib/proxy-tunnel.js` | `http:` 取得元に `http.Agent` を選択。意図的な中断でプロキシを冷却しない。 |
 | `test/stream-resolver.test.js` | ローカル取得元・親シグナル中断・Invidious 正規化の回帰テスト。 |
+| `test/providers-acethinker-freemake.test.js` | AceThinker / Freemake 正規化、取得元登録、サーキットブレーカーの回帰テスト。 |
 | `test/proxy-tunnel.test.js` | 中断時の冷却抑止・`http:` 取得元の回帰テスト。 |
 | `test/stability.test.js` | 自己 HTTP がないこと、プロキシ配線の静的検証。 |
 
@@ -41,11 +44,34 @@
   - 映像と音声が別トラックの場合は `separateAudio` と `audioUrl` を返し、クライアント側で `<video>` と音声を同期再生する。
   - 実確認例（2026-12-15）: Invidious は映像・音声とも `*.googlevideo.com` で HTTP 206、Piped は `piped-proxy.ducks.party` / `pipedproxy.treffler.cloud` から MP4 を取得できた。
 
+3.5 **AceThinker / Freemake 内部 API（2026-12-15 追加）**
+- **AceThinker**
+  - API 一覧は `https://raw.githubusercontent.com/toka-kun/Education/refs/heads/main/apis/AceThinker/yes.json` を1時間キャッシュで取得し、失敗時は期限切れキャッシュ→既定 `https://api.acethinker.ai/downloader` にフォールバックする（1分後に再取得）。
+  - 各ベースの `/api/getip.php` を fire-and-forget で叩いた後、`/api/dlapinewv2.php?url=https://www.youtube.com/watch?v=<id>` から `res_data.formats` を取得する。
+  - `normalizeAceThinkerVideo()`: `acodec` / `vcodec` が両方 'none' でない muxed を優先し、無ければ映像のみ + 音声のみを `separateAudio` / `audioUrl` として返す。`highstreamUrl` は最高画質の映像 URL。
+  - 実測: `formats` 12件（360p 統合 / 144p〜2160p 映像のみ / 140・249・250・251 音声のみ）を確認。URL は発行元の状態により Range が 403 になることがあるため、既存の URL 検証で落として次へ進む。
+- **Freemake**
+  - `https://downloader.freemake.com/api/videoinfo/<id>?atn=1` にブラウザ相当のヘッダー（`Origin` / `Referer` / `X-Processing-Id` / `X-User-Id` など）を付けて GET する。
+  - `normalizeFreemakeVideo()`: `qualities[]` の itag 18 を統合として優先し、無ければ `audioBitrate === 0` を映像のみ、それ以外（itag 18 を除く）を音声のみとして分離。音声は m4a / 高ビットレートを優先。
+  - 実測: `qualities` 4件（itag 137/136/134 映像のみ + itag 140 128kbps 音声）で、映像と音声の両方が `googlevideo.com` の Range 206 を返すことを確認。
+  - metrics / OPTIONS は付けなくても GET が成功することを確認したため、レイテンシを増やさないよう GET のみ行う。
+
+3.6 **取得元ヘルス（サーキットブレーカー）**
+- `lib/provider-health.js` が取得元ごとに「10分以内に5回失敗で30分ブロック」を管理する（wkt-Plus の `server/wakame.js` の方式を移植）。
+- `StreamResolver` はブロック中の取得元を発射せず、成功で失敗カウントを1つ下げ、勝者決定後に abort された敗者は失敗として数えない。
+- `/api/stream-status` で `stats.byProvider` と `health`（fails / blocked / lastError など、認証情報なし）を確認できる。
+
+3.7 **保存とフォールバック UI**
+- `GET /download/:videoId` は videoId から解決した直リンクだけをストリーム転送し、`Content-Disposition: attachment` を付ける（任意 URL を受け取らないので SSRF にならない）。
+- 動画ページで direct URL が取れなかった場合、プレイヤー内に `Youtube-Pro` / `YoutubeEdu-Kahoot` / `YoutubeEdu-Scratch` / `Youtube-nocookie` / `Elixir-Network` への切替ボタンを表示する（wkt-Plus のエラー画面のサーバー一覧相当）。
+- 再生メニューに `AceThinker` / `Freemake` を追加し、`/api/playback/acethinker/:id` と `/api/playback/freemake/:id` から単体でも選べる。`Youtube-Pro` の候補は `googlevideo → dl-pro → acethinker → freemake → edu(1.txt/2.txt) → nocookie → elixir`。
+
 4. **URL 検証と復旧**
    - `StreamResolver` は候補 URL を採用する前に `probeStreamUrl()` で `Range: bytes=0-1023` を送り、2xx かつ `video/*` / `audio/*` 系の応答であることを確認する。Min-Tube API が返す URL が生成元 IP に紐づいて 403 になるケースを除外するため。
    - 映像と音声が別トラックの場合は両方を並列検証する。検証で落ちた取得元は失敗扱いになり、次の取得元へ進む。
    - 全体締切は 12000ms、取得元タイムアウトは 5000ms。
    - `streamFetch` は死んだプロキシで失敗した場合、同じリクエストを direct 接続で1回再試行する（`createDirectFallbackFetch`）。
+   - googlevideo URL が IP バインドで 403 のときは、ホストを `redirector.googlevideo.com` に差し替えて再検証し、再生できた場合だけその URL を採用する（`withGooglevideoRedirector()`）。
    - 初期描画が一時的に失敗してプレースホルダになった場合、クライアントが `/api/playback/googlevideo/:id` を再取得して `<video>` を差し込む。
 
 5. **既存の性質（維持）**
@@ -56,6 +82,7 @@
 
 - 既存の `YT_META_PROXY` / `YT_META_PROXY_AUTO` / `YT_META_PROXY_SOURCES` / `YT_META_TLS_REJECT` をそのままストリームにも利用する。
 - Invidious / Piped インスタンスは環境変数で受け取らず、`INVIDIOUS_BASES` / `PIPED_BASES` に固定する。
+- AceThinker の API 一覧 URL は `ACETHINKER_LIST_URL`、既定ベースは `ACETHINKER_BASES`、Freemake は `FREEMAKE_BASE` に固定する。
 
 ## 検証
 
@@ -64,4 +91,11 @@ npm ci
 npm test
 ```
 
-`test/stability.test.js` が自己 HTTP の残存と Invidious / Piped 配線、`test/stream-resolver.test.js` がローカル取得元のレース参加と Invidious / Piped 正規化、`test/proxy-tunnel.test.js` が中断時の冷却抑止を検証する。
+`test/stability.test.js` が自己 HTTP の残存と Invidious / Piped 配線、`test/stream-resolver.test.js` がローカル取得元のレース参加と Invidious / Piped 正規化、`test/providers-acethinker-freemake.test.js` が AceThinker / Freemake 正規化・取得元登録・サーキットブレーカー、`test/proxy-tunnel.test.js` が中断時の冷却抑止を検証する。
+
+実 API 確認（2026-12-15）:
+- `GET /api/playback/freemake/dQw4w9WgXcQ` → 200 / `source=freemake` / `separateAudio=true` / 1135ms
+- `GET /api/playback/googlevideo/dQw4w9WgXcQ`（Min-Tube API 一覧を空にして主系を落とした条件）→ 200 / 3494ms
+- `GET /api/playback/acethinker/dQw4w9WgXcQ` → 上流 URL の状態により 502（検証失敗）または 200（検証成功）を確認
+- `GET /download/dQw4w9WgXcQ` → 200 / `video/mp4` / `Content-Disposition: attachment` / 先頭チャンク受信確認
+- `GET /api/stream-status` → 200 / 取得元統計とヘルス情報を返却

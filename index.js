@@ -6,12 +6,18 @@ const fetch = require("node-fetch");
 const cookieParser = require("cookie-parser");
 const https = require("https");
 const fs = require('fs');
+const crypto = require('crypto');
 const {
   StreamResolver,
   normalizeInvidiousVideo,
   normalizePipedVideo,
+  normalizeAceThinkerVideo,
+  normalizeFreemakeVideo,
   INVIDIOUS_BASES,
   PIPED_BASES,
+  ACETHINKER_BASES,
+  ACETHINKER_LIST_URL,
+  FREEMAKE_BASE,
 } = require("./lib/stream-resolver");
 const {
   buildNocookieUrl,
@@ -434,13 +440,42 @@ async function probeStreamUrl(url, signal) {
   }
 }
 
+// googlevideo の直リンクが発行元 IP に紐づいて 403 になる場合、
+// redirector.googlevideo.com 経由なら別エッジに振り分けられて再生できることがある。
+function withGooglevideoRedirector(url) {
+  if (typeof url !== 'string' || !url) return '';
+  try {
+    const parsed = new URL(url);
+    if (!/\.googlevideo\.com$/i.test(parsed.hostname) || parsed.hostname === 'redirector.googlevideo.com') {
+      return '';
+    }
+    parsed.hostname = 'redirector.googlevideo.com';
+    return parsed.toString();
+  } catch (e) {
+    return '';
+  }
+}
+
+async function ensurePlayableUrl(url, signal) {
+  if (await probeStreamUrl(url, signal)) return url;
+  const alt = withGooglevideoRedirector(url);
+  if (alt && (await probeStreamUrl(alt, signal))) return alt;
+  return '';
+}
+
 async function validateStreamData(data, signal) {
   if (!data || !isDirectStreamUrl(data.stream_url)) return false;
-  const checks = [probeStreamUrl(data.stream_url, signal)];
+  const checks = [ensurePlayableUrl(data.stream_url, signal)];
   if (data.separateAudio && data.audioUrl) {
-    checks.push(probeStreamUrl(data.audioUrl, signal));
+    checks.push(ensurePlayableUrl(data.audioUrl, signal));
   }
-  return (await Promise.all(checks)).every(Boolean);
+  const playable = await Promise.all(checks);
+  if (!playable.every(Boolean)) return false;
+  // redirector 経由で再生できた場合は、その URL を採用する（呼び出し元の data を更新）。
+  data.stream_url = playable[0];
+  if (data.separateAudio && data.audioUrl) data.audioUrl = playable[1];
+  if (data.highstreamUrl) data.highstreamUrl = playable[0];
+  return true;
 }
 
 const streamResolver = new StreamResolver({
@@ -607,12 +642,149 @@ async function fetchPipedData(videoId, signal, base = PIPED_BASES[0]) {
   return normalized;
 }
 
+// --- AceThinker 内部 API ---
+// API 一覧は GitHub raw の yes.json を 1 時間キャッシュで使う（wkt-Plus と同じ）。
+// 取得失敗時は期限切れキャッシュ、なければ既定の API ベースにフォールバックする。
+let aceThinkerBases = [];
+let aceThinkerBasesExpiry = 0;
+let aceThinkerListInflight = null;
+
+async function getAceThinkerBases() {
+  const now = Date.now();
+  if (aceThinkerBases.length && aceThinkerBasesExpiry > now) return aceThinkerBases;
+  if (aceThinkerListInflight) return aceThinkerListInflight;
+  aceThinkerListInflight = (async () => {
+    try {
+      const res = await fetchWithTimeout(ACETHINKER_LIST_URL, {
+        headers: { Accept: 'application/json' },
+      }, 5000, streamFetch);
+      if (res.ok) {
+        const list = await res.json();
+        const bases = (Array.isArray(list) ? list : [])
+          .filter((base) => typeof base === 'string' && /^https:\/\//i.test(base))
+          .map((base) => base.trim().replace(/\/+$/, ''));
+        if (bases.length) {
+          aceThinkerBases = bases;
+          aceThinkerBasesExpiry = now + 60 * 60 * 1000;
+          return aceThinkerBases;
+        }
+      }
+    } catch (e) {
+      // 下のフォールバックへ
+    }
+    if (!aceThinkerBases.length) aceThinkerBases = ACETHINKER_BASES.slice();
+    aceThinkerBasesExpiry = now + 60 * 1000; // 失敗時は1分後に再取得
+    return aceThinkerBases;
+  })().finally(() => {
+    aceThinkerListInflight = null;
+  });
+  return aceThinkerListInflight;
+}
+
+const ACETHINKER_HEADERS = {
+  'accept-language': 'ja,en;q=0.9,en-US;q=0.8',
+  'cache-control': 'no-cache',
+  'pragma': 'no-cache',
+  'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36',
+  'sec-ch-ua': '"Not:A-Brand";v="8", "Chromium";v="156", "Google Chrome";v="156"',
+  'sec-ch-ua-mobile': '?0',
+  'sec-ch-ua-platform': '"Windows"',
+  'sec-fetch-dest': 'empty',
+  'sec-fetch-mode': 'cors',
+  'sec-fetch-site': 'same-origin',
+};
+
+async function fetchAceThinkerData(videoId, signal, baseHint) {
+  const bases = await getAceThinkerBases();
+  const candidates = shuffle([...new Set([...bases, baseHint].filter(Boolean))]);
+  let lastError = null;
+  for (const rawBase of candidates) {
+    if (signal && signal.aborted) break;
+    const base = `${String(rawBase).replace(/\/+$/, '').replace(/\/downloader$/, '')}/downloader`;
+    try {
+      // ブラウザの事前通信を模倣する getip.php。結果は使わないので待たずに投げる。
+      fetchWithAbort(`${base}/api/getip.php`, {
+        headers: {
+          Accept: 'application/json, text/javascript, */*; q=0.01',
+          'X-Requested-With': 'XMLHttpRequest',
+          Referer: `${base}/`,
+          ...ACETHINKER_HEADERS,
+        },
+        ...(signal ? { signal } : {}),
+      }, 1500, (response) => response.text(), streamFetch).catch(() => {});
+
+      const apiUrl = `${base}/api/dlapinewv2.php?url=https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
+      const data = await fetchWithAbort(apiUrl, {
+        headers: {
+          Accept: 'application/json, text/plain, */*',
+          Referer: `${base}/`,
+          ...ACETHINKER_HEADERS,
+        },
+        ...(signal ? { signal } : {}),
+      }, 4000, async (response) => {
+        if (!response.ok) throw new Error(`AceThinker HTTP ${response.status}`);
+        return response.json();
+      }, streamFetch);
+
+      const normalized = normalizeAceThinkerVideo(data);
+      if (!normalized || !isDirectStreamUrl(normalized.stream_url)) {
+        throw new Error('AceThinker returned no direct stream URL');
+      }
+      if (!normalized.videoId) normalized.videoId = videoId;
+      return normalized;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError || new Error('AceThinker API failed');
+}
+
+// --- Freemake 内部 API ---
+// ブラウザからの実通信と同じヘッダー一式を付けて /api/videoinfo/:id を叩く。
+// metrics / OPTIONS は付けなくても GET が成功することを実測で確認済みのため、
+// レイテンシを増やさないよう GET のみ行う。
+const freemakeHeaders = () => ({
+  Accept: 'application/json, text/javascript, */*; q=0.01',
+  Origin: 'https://www.freemake.com',
+  Referer: 'https://www.freemake.com/jp/free_video_downloader/',
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36',
+  'X-Analytics-Header': 'UA-18256617-1',
+  'X-CF-Country': 'JP',
+  'X-Experiments': 'ss641.disabled;ss644_360p.disabled;ss656.disabled;ss661.enabled;cs210.media_element',
+  'X-Processing-Id': crypto.randomUUID(),
+  'X-Remote-Host': 'www.freemake.com',
+  'X-Request-Attempt': '1',
+  'X-Session-Id': String(Math.floor(Math.random() * 2000000000)),
+  'X-User-Browser': 'Chrome',
+  'X-User-Id': crypto.randomUUID(),
+  'X-User-Platform': 'Windows x86_64',
+});
+
+async function fetchFreemakeData(videoId, signal) {
+  const url = `${FREEMAKE_BASE}/api/videoinfo/${encodeURIComponent(videoId)}?atn=1`;
+  const data = await fetchWithAbort(url, {
+    headers: freemakeHeaders(),
+    ...(signal ? { signal } : {}),
+  }, 4000, async (response) => {
+    if (!response.ok) throw new Error(`Freemake HTTP ${response.status}`);
+    return response.json();
+  }, streamFetch);
+  const normalized = normalizeFreemakeVideo(data);
+  if (!normalized || !isDirectStreamUrl(normalized.stream_url)) {
+    throw new Error('Freemake returned no direct stream URL');
+  }
+  if (!normalized.videoId) normalized.videoId = videoId;
+  return normalized;
+}
+
 const streamLocalHandlers = {
   'sia-dl': fetchSiaDlData,
   'rapid': fetchRapidData,
   'ai-fetch': fetchAiFetchData,
   'invidious': fetchInvidiousData,
   'piped': fetchPipedData,
+  'acethinker': fetchAceThinkerData,
+  'freemake': fetchFreemakeData,
 };
 
 // --- 動画サーバー（再生モード）の共通解決 ---
@@ -645,6 +817,20 @@ async function resolveDlProPlayback(videoId) {
   return resolveGooglevideoPlayback(videoId);
 }
 
+// AceThinker / Freemake の単体取得（再生モードから直接呼ぶ用）。
+// 取得した URL は実際に Range で再生可能か検証してから返す。
+async function resolveDirectProviderPlayback(videoId, fetcher) {
+  const data = await fetcher(videoId);
+  if (!data || !isDirectStreamUrl(data.stream_url)) throw new Error('direct stream URL was not resolved');
+  if (!(await validateStreamData(data))) throw new Error('stream URL validation failed');
+  const result = { url: String(data.stream_url).trim() };
+  if (data.separateAudio && data.audioUrl) {
+    result.audioUrl = data.audioUrl;
+    result.separateAudio = true;
+  }
+  return result;
+}
+
 function playbackBaseUrl(req) {
   const forwarded = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
   const protocol = forwarded === 'https' ? 'https' : (req.protocol || 'http');
@@ -670,6 +856,10 @@ async function resolvePlaybackOption(mode, videoId, baseUrl) {
       return playbackOption(mode, 'stream-resolver', await resolveGooglevideoPlayback(videoId));
     case 'dl-pro':
       return playbackOption(mode, 'dl-pro', await resolveDlProPlayback(videoId));
+    case 'acethinker':
+      return playbackOption(mode, 'acethinker', await resolveDirectProviderPlayback(videoId, fetchAceThinkerData));
+    case 'freemake':
+      return playbackOption(mode, 'freemake', await resolveDirectProviderPlayback(videoId, fetchFreemakeData));
     case 'youtube-nocookie':
       return playbackOption(mode, 'youtube-nocookie', buildNocookieUrl(videoId));
     case 'youtubeedu-kahoot':
@@ -684,6 +874,8 @@ async function resolvePlaybackOption(mode, videoId, baseUrl) {
         fetchImpl: fetch,
         resolveGooglevideo: () => resolveGooglevideoPlayback(videoId).catch(() => ''),
         resolveDlPro: () => resolveDlProPlayback(videoId).catch(() => ''),
+        resolveAceThinker: () => resolveDirectProviderPlayback(videoId, fetchAceThinkerData).catch(() => ''),
+        resolveFreemake: () => resolveDirectProviderPlayback(videoId, fetchFreemakeData).catch(() => ''),
       });
     default:
       return null;
@@ -1551,9 +1743,21 @@ const isDirectStreamUrl = (url) =>
 function buildPlayerHtml({ videoId, videoData }) {
   const rawUrl = (videoData && videoData.stream_url) || "";
   if (!isDirectStreamUrl(rawUrl)) {
+    // 全取得元が失敗しても、埋め込み系サーバーへ即座に切り替えられる導線を残す
+    // （wkt-Plus のエラー画面がサーバー一覧を出すのと同じ考え方）。
+    const safeId = encodeURIComponent(videoId);
+    const fallbackButtons = [
+      ['Youtube-Pro', `/api/playback/youtube-pro/${safeId}`],
+      ['YoutubeEdu-Kahoot', `/api/playback/youtubeedu-kahoot/${safeId}`],
+      ['YoutubeEdu-Scratch', `/api/playback/youtubeedu-scratch/${safeId}`],
+      ['Youtube-nocookie', `/api/playback/youtube-nocookie/${safeId}`],
+      ['Elixir-Network', `/api/playback/elixir-network/${safeId}`],
+    ].map(([label, path]) =>
+      `<button type="button" onclick="event.stopPropagation();changeServer('${label}', '${path}', event)" style="background:#272727;color:#fff;border:1px solid #444;border-radius:18px;padding:8px 14px;cursor:pointer;font-size:13px;">${label} で再生</button>`
+    ).join('');
     return {
       mode: "googlevideo",
-      html: `<div id="mainPlayer" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:#000;color:#aaa;position:relative;z-index:10;">直接再生できるストリームURLが見つかりませんでした</div>`,
+      html: `<div id="mainPlayer" style="width:100%;height:100%;display:flex;flex-direction:column;gap:12px;align-items:center;justify-content:center;background:#000;color:#aaa;position:relative;z-index:10;text-align:center;padding:16px;">直接再生できるストリームURLが見つかりませんでした<div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">${fallbackButtons}</div></div>`,
     };
   }
   const audioUrl = videoData && videoData.separateAudio ? videoData.audioUrl || "" : "";
@@ -1977,6 +2181,8 @@ const renderedMode = playerState.mode;
                         <div class="server-option active" onclick="changeServer('googlevideo', '', event)">Googlevideo</div>
                         <div class="server-option" onclick="changeServer('youtube-nocookie', '/api/playback/youtube-nocookie/${safeId}', event)">Youtube-nocookie</div>
                         <div class="server-option" onclick="changeServer('DL-Pro', '/api/playback/dl-pro/${safeId}', event)">DL-Pro</div>
+                        <div class="server-option" onclick="changeServer('AceThinker', '/api/playback/acethinker/${safeId}', event)">AceThinker</div>
+                        <div class="server-option" onclick="changeServer('Freemake', '/api/playback/freemake/${safeId}', event)">Freemake</div>
                         <div class="server-option" onclick="changeServer('YoutubeEdu-Kahoot', '/api/playback/youtubeedu-kahoot/${safeId}', event)">YoutubeEdu-Kahoot</div>
                         <div class="server-option" onclick="changeServer('YoutubeEdu-Scratch', '/api/playback/youtubeedu-scratch/${safeId}', event)">YoutubeEdu-Scratch</div>
                         <div class="server-option" onclick="changeServer('Youtube-Pro', '/api/playback/youtube-pro/${safeId}', event)">Youtube-Pro</div>
@@ -1984,7 +2190,7 @@ const renderedMode = playerState.mode;
                     </div>
                 </div>
             </div>
-            <div style="display:flex; gap:8px;"><button class="action-btn">👍 ${videoData.likeCount || 0}</button><button class="action-btn">共有</button></div>
+            <div style="display:flex; gap:8px;"><button class="action-btn">👍 ${videoData.likeCount || 0}</button><button class="action-btn">共有</button><a class="action-btn" href="/download/${safeId}" style="text-decoration:none;color:inherit;">保存</a></div>
         </div>
         <div class="description-box" id="descriptionBox" onclick="toggleDescription(event)">
             <b>${videoData.videoViews || '0'} 回視聴</b>
@@ -2454,6 +2660,33 @@ app.get('/rapid/:id', async (req, res) => {
   }
 });
 
+// AceThinker / Freemake の単体取得 API（JSON）。レース内では localHandlers として直接呼ぶ。
+app.get('/acethinker/:videoId', async (req, res) => {
+  const upstream = abortOnResponseClose(res);
+  try {
+    const data = await fetchAceThinkerData(req.params.videoId, upstream.signal);
+    if (upstream.signal.aborted || res.destroyed) return;
+    res.json(data);
+  } catch (error) {
+    if (!res.destroyed) res.status(502).json({ error: 'AceThinker stream unavailable', message: error.message });
+  } finally {
+    upstream.cleanup();
+  }
+});
+
+app.get('/freemake/:videoId', async (req, res) => {
+  const upstream = abortOnResponseClose(res);
+  try {
+    const data = await fetchFreemakeData(req.params.videoId, upstream.signal);
+    if (upstream.signal.aborted || res.destroyed) return;
+    res.json(data);
+  } catch (error) {
+    if (!res.destroyed) res.status(502).json({ error: 'Freemake stream unavailable', message: error.message });
+  } finally {
+    upstream.cleanup();
+  }
+});
+
 // --- 追加: コメントの追加読み込み用API ---
 app.get("/api/comments/:videoId", async (req, res) => {
   const videoId = req.params.videoId;
@@ -2506,6 +2739,72 @@ app.get('/streams', (req, res) => {
     const cacheData = Object.fromEntries(videoCache);
     res.json(cacheData);
 });
+
+// 取得元の稼働状況（統計 + サーキットブレーカー）。認証情報は含まない。
+app.get('/api/stream-status', (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({
+    ...streamResolver.status(),
+    apiListCount: apiListCache.length,
+    aceThinkerBases,
+    now: Date.now(),
+  });
+});
+
+// 動画の保存（Choco-Tube-Plus の /download 相当）。
+// 任意 URL を受け取ると SSRF になるため、videoId から解決した直リンクだけを転送する。
+app.get('/download/:videoId', async (req, res) => {
+  const videoId = req.params.videoId;
+  if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+    return res.status(400).type('text/plain').send('invalid video id');
+  }
+  const upstream = abortOnResponseClose(res);
+  try {
+    const resolved = await streamResolver.resolve(videoId, {
+      apiList: await resolveApiList(),
+      baseUrl: playbackBaseUrl(req),
+      localHandlers: streamLocalHandlers,
+      signal: upstream.signal,
+    });
+    const data = resolved && resolved.data;
+    if (!data || !isDirectStreamUrl(data.stream_url)) {
+      return res.status(502).type('text/plain').send('stream unavailable');
+    }
+    const upstreamRes = await streamFetch(data.stream_url, {
+      method: 'GET',
+      headers: { 'User-Agent': userAgents[0] },
+      signal: upstream.signal,
+    });
+    if (!upstreamRes || !upstreamRes.ok) {
+      return res.status(502).type('text/plain').send('upstream stream error');
+    }
+    const baseName = String(data.videoTitle || videoId)
+      .replace(/[\\/:*?"<>|\r\n\t]+/g, '_')
+      .trim()
+      .slice(0, 120) || videoId;
+    res.setHeader('Content-Type', upstreamRes.headers.get('content-type') || 'video/mp4');
+    const length = upstreamRes.headers.get('content-length');
+    if (length) res.setHeader('Content-Length', length);
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(`${baseName}.mp4`)}`);
+    res.setHeader('Cache-Control', 'no-store');
+    if (upstreamRes.body && typeof upstreamRes.body.pipe === 'function') {
+      upstreamRes.body.on('error', () => {
+        if (!res.headersSent) res.status(502);
+        res.end();
+      });
+      upstreamRes.body.pipe(res);
+    } else {
+      const buffer = Buffer.from(await upstreamRes.arrayBuffer());
+      res.end(buffer);
+    }
+  } catch (error) {
+    if (!res.headersSent && !res.destroyed) {
+      res.status(502).type('text/plain').send('download failed');
+    }
+  } finally {
+    upstream.cleanup();
+  }
+});
 // --- 再生方式の共通 JSON API ---
 // 新しいクライアントは JSON の { url, type, source } を受け取り、
 // type=video なら <video>、type=iframe なら <iframe> を組み立てる。
@@ -2515,6 +2814,8 @@ const PLAYBACK_MODES = new Set([
   'youtubeedu-kahoot',
   'youtubeedu-scratch',
   'dl-pro',
+  'acethinker',
+  'freemake',
   'youtube-pro',
   'elixir-network',
 ]);

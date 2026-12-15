@@ -8,6 +8,7 @@ const {
   buildNocookieUrl,
   buildElixirUrl,
   fetchEduEmbedUrl,
+  clearEduParamCache,
   selectBestPlayback,
 } = require('../lib/playback-modes');
 
@@ -54,6 +55,53 @@ test('Kahoot は 1.txt、Scratch は 2.txt を毎回 no-store で取得する', 
   assert.equal(calls[0].options.headers['Cache-Control'], 'no-cache');
   assert.equal(kahoot, 'https://www.youtubeeducation.com/embed/vid00000001?rel=0&vl=1');
   assert.equal(scratch, 'https://www.youtubeeducation.com/embed/vid00000002?rel=0&vl=1');
+});
+
+test('Youtube-Pro は acethinker / freemake も候補に含める', async () => {
+  const fetchImpl = async () => ({ ok: true, text: async () => '?rel=0' });
+  const ace = await selectBestPlayback('vid00000012', {
+    fetchImpl,
+    resolveGooglevideo: async () => '',
+    resolveDlPro: async () => '',
+    resolveAceThinker: async () => ({
+      url: 'https://rr1---sn.googlevideo.com/videoplayback?id=ace',
+      audioUrl: 'https://rr1---sn.googlevideo.com/videoplayback?id=ace-audio',
+      separateAudio: true,
+    }),
+    resolveFreemake: async () => '',
+  });
+  assert.equal(ace.mode, 'acethinker');
+  assert.equal(ace.type, 'video');
+  assert.equal(ace.separateAudio, true);
+
+  const free = await selectBestPlayback('vid00000013', {
+    fetchImpl,
+    resolveGooglevideo: async () => '',
+    resolveDlPro: async () => '',
+    resolveAceThinker: async () => { throw new Error('unavailable'); },
+    resolveFreemake: async () => 'https://rr1---sn.googlevideo.com/videoplayback?id=free',
+  });
+  assert.equal(free.mode, 'freemake');
+  assert.equal(free.type, 'video');
+});
+
+test('edu パラメータ取得失敗時は直近の成功値にフォールバックする', async () => {
+  clearEduParamCache();
+  let fail = false;
+  const fetchImpl = async () => (fail
+    ? { ok: false, status: 503 }
+    : { ok: true, text: async () => '?rel=0' });
+
+  const first = await fetchEduEmbedUrl('kahoot', 'vid00000009', { fetchImpl });
+  fail = true;
+  const second = await fetchEduEmbedUrl('kahoot', 'vid00000010', { fetchImpl });
+
+  assert.equal(first, 'https://www.youtubeeducation.com/embed/vid00000009?rel=0');
+  assert.equal(second, 'https://www.youtubeeducation.com/embed/vid00000010?rel=0', '失敗時は前回のパラメータで再生を継続');
+
+  // 一度も成功していない mode は失敗をそのまま返す
+  await assert.rejects(() => fetchEduEmbedUrl('scratch', 'vid00000011', { fetchImpl }));
+  clearEduParamCache();
 });
 
 test('Youtube-Pro は優先度順に最初の利用可能方式を選ぶ', async () => {
