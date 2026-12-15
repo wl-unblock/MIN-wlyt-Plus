@@ -22,7 +22,7 @@
 | Youtube-nocookie | `youtube-nocookie` | nocookie 埋め込み | `https://www.youtube-nocookie.com/embed/<id>?autoplay=1` |
 | YoutubeEdu-Kahoot | `youtubeedu-kahoot` | 教育用埋め込み | `edu/1.txt` のパラメータを毎回取得 |
 | YoutubeEdu-Scratch | `youtubeedu-scratch` | 教育用埋め込み | `edu/2.txt` のパラメータを毎回取得 |
-| DL-Pro | `dl-pro` | direct stream URL 取得 | `getlate.dev` のリダイレクト先。`/360/:id` は互換別名 |
+| DL-Pro | `dl-pro` | direct stream URL 取得 | まず `getlate.dev` のリダイレクト先。403/タイムアウト時は `StreamResolver` の direct URL にフォールバック。`/360/:id` は互換別名 |
 | Youtube-Pro | `youtube-pro` | 全方式から最適な 1 つを選択 | 下記「選択順序」を参照 |
 | Elixir-Network | `elixir-network` | Wisp 経由の埋め込み | `/proxy/embed.html#https://www.youtube-nocookie.com/embed/<id>` |
 

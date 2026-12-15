@@ -560,8 +560,21 @@ async function resolveGooglevideoPlayback(videoId) {
   return result;
 }
 
+// DL-Pro: getlate.dev のリダイレクト先を第一候補にし、403/タイムアウト時は
+// StreamResolver（Min-Tube / Invidious 等）の direct URL へフォールバックする。
+async function resolveDlProPlayback(videoId) {
+  try {
+    const url = await streamResolver.getLateUrl(videoId);
+    if (isDirectStreamUrl(url)) return { url: String(url).trim() };
+  } catch (e) {
+    // IP BAN 環境では getlate.dev が 403 を返すことがあるため下へ落とす
+  }
+  return resolveGooglevideoPlayback(videoId);
+}
+
 function playbackBaseUrl(req) {
-  const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+  const forwarded = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  const protocol = forwarded === 'https' ? 'https' : (req.protocol || 'http');
   return `${protocol}://${req.get('host')}`;
 }
 
@@ -583,7 +596,7 @@ async function resolvePlaybackOption(mode, videoId, baseUrl) {
     case 'googlevideo':
       return playbackOption(mode, 'stream-resolver', await resolveGooglevideoPlayback(videoId));
     case 'dl-pro':
-      return playbackOption(mode, 'getlate.dev', await streamResolver.getLateUrl(videoId));
+      return playbackOption(mode, 'dl-pro', await resolveDlProPlayback(videoId));
     case 'youtube-nocookie':
       return playbackOption(mode, 'youtube-nocookie', buildNocookieUrl(videoId));
     case 'youtubeedu-kahoot':
@@ -597,7 +610,7 @@ async function resolvePlaybackOption(mode, videoId, baseUrl) {
         baseUrl,
         fetchImpl: fetch,
         resolveGooglevideo: () => resolveGooglevideoPlayback(videoId).catch(() => ''),
-        resolveDlPro: () => streamResolver.getLateUrl(videoId).catch(() => ''),
+        resolveDlPro: () => resolveDlProPlayback(videoId).catch(() => ''),
       });
     default:
       return null;

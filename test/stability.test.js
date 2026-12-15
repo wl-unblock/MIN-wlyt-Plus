@@ -198,6 +198,12 @@ test('再生モードは共通モジュールと JSON API に集約されてい�
   assert.match(modes, /cache: 'no-store'/, 'パラメータは毎回取得する');
   assert.match(modes, /selectBestPlayback/, 'Youtube-Pro は全方式を評価する');
   assert.match(root, /type: playbackTypeOf\(url\)/, 'video / iframe を URL から判定する');
+  assert.match(root, /async function resolveDlProPlayback/, 'DL-Pro は専用フォールバックを持つ');
+  assert.match(
+    root,
+    /getLateUrl\(videoId\)[\s\S]{0,220}resolveGooglevideoPlayback\(videoId\)/,
+    'getlate.dev 失敗時に StreamResolver の direct URL へ落ちる'
+  );
 });
 
 test('service worker only precaches valid app-shell paths', () => {

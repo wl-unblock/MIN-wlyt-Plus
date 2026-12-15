@@ -180,6 +180,12 @@ test('共通再生 API は埋め込み方式を type=iframe で返す', async ()
   assert.equal(elixir.mode, 'elixir-network');
   assert.equal(elixir.type, 'iframe');
   assert.match(elixir.url, /\/proxy\/embed\.html#https:\/\/www\.youtube-nocookie\.com\/embed\//);
+
+  const forwardedRes = await get(`/api/playback/elixir-network/${VIDEO_ID}`, {
+    'x-forwarded-proto': 'https,http',
+  });
+  const forwarded = await forwardedRes.json();
+  assert.match(forwarded.url, /^https:\/\//, 'x-forwarded-proto のカンマ区切りでも https を採用する');
 });
 
 test('タイトルに引用符や </script> が入ってもページの JS が壊れない', async () => {
