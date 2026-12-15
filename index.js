@@ -334,12 +334,23 @@ async function resolveApiList(timeout = 1000) {
 }
 
 function fetchWithTimeout(url, options = {}, timeout = 5000, fetchImpl = fetch) {
-  return Promise.race([
-    fetchImpl(url, options),
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new Error(`Timeout after ${timeout}ms`)), timeout)
-    )
-  ]);
+  // Promise.race だけだと、成功時にタイマーが残ってイベントループを遅らせ、
+  // 失敗時にタイマー側の reject が未処理になることがある。
+  // AbortController で実際に中断し、タイマーは必ず片付ける。
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  const opts = { ...options, signal: options.signal || controller.signal };
+  return fetchImpl(url, opts)
+    .then((res) => {
+      clearTimeout(timer);
+      return res;
+    }, (err) => {
+      clearTimeout(timer);
+      if (controller.signal.aborted) {
+        throw new Error(`Timeout after ${timeout}ms`);
+      }
+      throw err;
+    });
 }
 
 // ストリーム提供元の上流リクエストを、タイムアウト時に実際に中断する。
@@ -498,7 +509,11 @@ const streamResolver = new StreamResolver({
 // 取得元ごとの本体。HTTPルートと StreamResolver のローカル取得元の両方から使う。
 // signal は呼び出し側（レースの勝者決定 or クライアント切断）から渡す。
 async function fetchRapidData(videoId, signal) {
-  const selectedKey = keys[Math.floor(Math.random() * keys.length)];
+  // 環境変数が未設定だと keys の要素が空文字になり、そのまま送ると必ず 401 になる。
+  // 実キーが無ければ通信せず即座に失敗させる（レースの他取得元を待たせるだけ）。
+  const usableKeys = keys.filter((k) => typeof k === 'string' && k.trim() && !k.startsWith('process.env'));
+  if (!usableKeys.length) throw new Error('RapidAPI key is not configured');
+  const selectedKey = usableKeys[Math.floor(Math.random() * usableKeys.length)];
   const url = `https://${RAPID_API_HOST}/dl?id=${videoId}`;
   const data = await fetchWithAbort(url, {
     method: 'GET',
@@ -514,8 +529,12 @@ async function fetchRapidData(videoId, signal) {
   }, streamFetch);
 
   if (data.status !== "OK") throw new Error('RapidAPI returned non-OK status');
-  const highResStream = data.adaptiveFormats?.find((f) => f.qualityLabel === '1080p') || data.adaptiveFormats?.[0];
-  const audioStream = data.adaptiveFormats?.find((f) => f.mimeType.includes('audio')) || data.adaptiveFormats?.[data.adaptiveFormats?.length - 1];
+  const formats = Array.isArray(data.adaptiveFormats) ? data.adaptiveFormats : [];
+  const highResStream = formats.find((f) => f.qualityLabel === '1080p') || formats[0];
+  // mimeType が無い要素で .includes が落ちないようにする（以前はここで TypeError になり
+  // 取得元全体が失敗扱いになっていた）。
+  const audioStream = formats.find((f) => typeof f?.mimeType === 'string' && f.mimeType.includes('audio'))
+    || formats[formats.length - 1];
   const channelImageUrl = data.channelThumbnail?.[0]?.url || data.author?.thumbnails?.[0]?.url
     || `/api/avatar?name=${encodeURIComponent(data.channelTitle || 'Youtube Channel')}`;
 
@@ -608,7 +627,10 @@ async function fetchAiFetchData(videoId, signal) {
   return {
     stream_url: finalStreamUrl,
     highstreamUrl: finalStreamUrl,
-    audioUrl: finalStreamUrl,
+    // AI Fetch は映像と音声を分けて返さないので audioUrl は空のままにする。
+    // （以前は stream_url をそのまま入れていたため、分離音声として扱われ
+    //   同じ URL を音声としても読み込む二重再生になり得た）
+    audioUrl: "",
     videoId,
     channelId: "",
     channelName: titleInfo.channelName,
@@ -1503,7 +1525,7 @@ app.use((req, res, next) => {
   next();
 });
 
-setInterval(() => {
+const cacheSweepTimer = setInterval(() => {
     const now = Date.now();
     for (const [videoId, cachedItem] of videoCache.entries()) {
         if (cachedItem.expiry < now) {
@@ -1512,6 +1534,8 @@ setInterval(() => {
     }
     streamResolver.sweep();
 }, 300000);
+// 他のタイマーと同じく、プロセス終了を引きずらないよう unref する。
+if (typeof cacheSweepTimer.unref === 'function') cacheSweepTimer.unref();
 
 // ミドルウェア: 人間確認
 // /video/* と /api/* は対象外。ここをガードすると動画ページ遷移が認証画面で詰むため。
@@ -1533,7 +1557,9 @@ app.use(async (req, res, next) => {
       ];
       const randomPage = pages[Math.floor(Math.random() * pages.length)];
       try {
-        const response = await fetch(randomPage);
+        // 上流が遅い・応答しないときでもトップページが固まらないよう上限を付ける。
+        const response = await fetchWithTimeout(randomPage, {}, 5000);
+        if (!response.ok) throw new Error(`human check HTTP ${response.status}`);
         const htmlContent = await response.text();
         return res.render("robots", { content: htmlContent });
       } catch (err) {
@@ -1654,7 +1680,7 @@ app.get("/api/recommendations", async (req, res) => {
       if (fast && fast.items && fast.items.length) return res.json(fast);
     }
 
-    const cleanKwd = title
+    const cleanKwd = String(title || '')
       .replace(/[【】「」()!！?？\[\]]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
@@ -1678,9 +1704,12 @@ app.get("/api/recommendations", async (req, res) => {
     for (const item of rawList) {
       if (!item.id || item.type !== 'video') continue;
       if (seenIds.has(item.id)) continue;
+      // タイトルが無い項目で .toLowerCase() が落ちて関連動画が全滅しないようにする。
+      const itemTitle = String(item.title || '');
+      if (!itemTitle) continue;
 
       // タイトルの正規化による「重複内容」の排除
-      const normalized = item.title.toLowerCase()
+      const normalized = itemTitle.toLowerCase()
         .replace(/\s+/g, '')
         .replace(/official|lyrics|mv|musicvideo|video|公式|実況|解説/g, '');
 
@@ -1776,14 +1805,17 @@ function buildPlayerHtml({ videoId, videoData }) {
 
 app.get("/video/:id", async (req, res, next) => {
 const videoId = req.params.id;
+let upstream = null;
 try {
 let videoData = null;
 // コメントはプレイヤー表示のクリティカルパスから外し、ページ表示後に必要なタイミングで取得する。
 
-const protocol = req.headers['x-forwarded-proto'] || 'http';
+// x-forwarded-proto はプロキシを挟むと "https,http" のようにカンマ区切りで来る。
+// 先頭の値だけを使う（playbackBaseUrl と同じ扱い）。
+const protocol = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim() || 'http';
 const host = req.headers.host;
 const baseUrl = `${protocol}://${host}`;
-const upstream = abortOnResponseClose(res);
+upstream = abortOnResponseClose(res);
 
 // --- ストリーム取得（高速化版） ---
 // 動画本体が再生可能になった時点で HTML を返す。コメントは /api/comments から後読みし、
@@ -2056,7 +2088,7 @@ const shortsHtml = `
                 const params = new URLSearchParams({ title: ${jsString(videoData.videoTitle)}, channel: ${jsString(videoData.channelName)}, id: ${jsString(videoId)} });
                 const res = await fetch(\`/api/recommendations?\${params.toString()}\`);
                 const data = await res.json();
-                const nextShort = data.items.find(item => item.title.includes('#')) || data.items[0];
+                const nextShort = data.items.find(item => String(item.title || '').includes('#')) || data.items[0];
                 if (nextShort) { window.location.href = '/video/' + nextShort.id; } else { window.location.href = '/'; }
             } catch (e) { window.location.href = '/'; }
         }
@@ -2476,8 +2508,8 @@ const renderedMode = playerState.mode;
         const params = new URLSearchParams({ title: ${jsString(videoData.videoTitle)}, channel: ${jsString(videoData.channelName)}, id: ${jsString(videoId)} });
         const res = await fetch(\`/api/recommendations?\${params.toString()}\`);
         const data = await res.json();
-        const shorts = data.items.filter(item => item.title.includes('#'));
-        const regulars = data.items.filter(item => !item.title.includes('#'));
+        const shorts = data.items.filter(item => String(item.title || '').includes('#'));
+        const regulars = data.items.filter(item => !String(item.title || '').includes('#'));
         document.getElementById('recommendations').innerHTML = regulars.map(item => \`
             <a href="/video/\${encodeURIComponent(item.id)}" class="rec-item">
                 <div class="rec-thumb"><img src="https://i.ytimg.com/vi/\${encodeURIComponent(item.id)}/mqdefault.jpg" loading="lazy"></div>
@@ -2642,7 +2674,8 @@ const renderedMode = playerState.mode;
     upstream.cleanup();
     res.send(html);
   } catch (err) {
-    upstream.cleanup();
+    // upstream は try 内で代入されるので、生成前に例外が起きた場合も安全に扱う。
+    if (upstream) upstream.cleanup();
     next(err);
   }
 });
@@ -3248,9 +3281,6 @@ app.get("/use-api", (req, res) => {
 app.get("/version", (req, res) => {
   res.sendFile(path.join(__dirname, "public", "raw/version.json"));
 });
-app.get("/ai", (req, res) => {
-  res.sendFile(path.join(__dirname, "public", "app/ac.html"));
-});
 app.get("/vc", (req, res) => {
   res.sendFile(path.join(__dirname, "public", "app/Vc.html"));
 });
@@ -3261,7 +3291,7 @@ app.get("/croxy", (req, res) => {
   res.sendFile(path.join(__dirname, "public", "proxy/croxy.html"));
 });
 app.get("/games.json", (req, res) => {
-  res.sendFile(path.join(__dirname, "public", "game/game.json"));
+  res.sendFile(path.join(__dirname, "public", "game/games.json"));
 });
 app.get("/gust", (req, res) => {
   res.sendFile(path.join(__dirname, "public", "proxy/GUST.html"));
@@ -3382,7 +3412,7 @@ app.get('/api/inv/channel/:name', async (req, res) => {
   const url = `${INVIDIOUS_CHANNEL}?q=${encodeURIComponent(channelName)}&type=channel`;
 
   try {
-    const response = await fetch(url);
+    const response = await fetchWithTimeout(url, {}, 4000, streamFetch);
 
     if (!response.ok) {
       return res
@@ -3400,8 +3430,21 @@ app.get('/api/inv/channel/:name', async (req, res) => {
 });
 
 app.get("/channel/:channelName", (req, res) => {
-  const channelName = decodeURIComponent(req.params.channelName);
+  // Express は既にパスパラメータをデコードして渡す。もう一度 decode すると
+  // "100%" のような名前で URIError になり 500 になるため、デコードしない。
+  // 万一エンコードされたまま渡ってきた場合用に安全デコードだけ試す。
+  let channelName = String(req.params.channelName || '');
+  try {
+    if (/%[0-9A-Fa-f]{2}/.test(channelName)) channelName = decodeURIComponent(channelName);
+  } catch (e) {
+    // 壊れた % エスケープはそのまま使う
+  }
+  if (!channelName) return res.status(400).type('text/plain').send('channel name required');
   const initial = channelName.charAt(0).toUpperCase();
+  // チャンネル名はユーザー入力由来なので、HTML / JS に埋め込む前に必ず逃がす。
+  const safeNameHtml = escapeHtml(channelName);
+  const safeNameJs = jsString(channelName);
+  const safeInitialHtml = escapeHtml(initial);
   // チャンネルごとにアバター背景色を決定（固定色・フォールバック用）
   const colors = ['#ff0000','#ff6d00','#ffd600','#00c853','#00b0ff','#651fff','#d500f9','#f50057'];
   const colorIndex = channelName.split('').reduce((a, c) => a + c.charCodeAt(0), 0) % colors.length;
@@ -3412,7 +3455,7 @@ app.get("/channel/:channelName", (req, res) => {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${channelName} - Min-WLYT-Plus</title>
+  <title>${safeNameHtml} - Min-WLYT-Plus</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;700&display=swap" rel="stylesheet">
   <style>
@@ -3672,15 +3715,15 @@ app.get("/channel/:channelName", (req, res) => {
   <div class="channel-header">
     <div class="channel-avatar" id="channelAvatar">
       <img id="channelAvatarImg" src="" alt="">
-      <span class="avatar-initial" id="avatarInitial">${initial}</span>
+      <span class="avatar-initial" id="avatarInitial">${safeInitialHtml}</span>
     </div>
     <div class="channel-info">
       <div class="channel-title-row">
-        <div class="channel-title" id="channelTitle">${channelName}</div>
+        <div class="channel-title" id="channelTitle">${safeNameHtml}</div>
         <svg class="verified-badge" id="verifiedBadge" viewBox="0 0 24 24"><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10 10-4.5 10-10S17.5 2 12 2zM10 17l-5-5 1.4-1.4 3.6 3.6 7.6-7.6L19 8l-9 9z"/></svg>
       </div>
       <div class="channel-meta">
-        <span id="channelHandle">@${channelName.toLowerCase().replace(/\s+/g, '')}</span>
+        <span id="channelHandle">@${escapeHtml(channelName.toLowerCase().replace(/\s+/g, ''))}</span>
         <span id="subCount"></span>
         <span id="videoCountDisplay"></span>
       </div>
@@ -3710,8 +3753,8 @@ app.get("/channel/:channelName", (req, res) => {
 </div>
 
 <script>
-  const CHANNEL_NAME = ${JSON.stringify(channelName)};
-  const initial = ${JSON.stringify(initial)};
+  const CHANNEL_NAME = ${safeNameJs};
+  const initial = ${jsString(initial)};
   let currentPage = 0;
   let isLoading = false;
   let isEnd = false;
@@ -3898,10 +3941,13 @@ app.get('/stream/inv/:videoId', async (req, res) => {
 
 app.get("/img/:videoId", (req, res) => {
     const { videoId } = req.params;
+    // videoId は URL のパスへ埋め込むため、検証せずに使うと
+    // "..%2F..%2F" のような値で意図しないパスへ飛ばせてしまう。
+    if (!isValidId(videoId)) return res.status(400).send("Invalid video ID");
 
     const url = `https://i3.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
-    https.get(url, (ytRes) => {
+    const upstreamReq = https.get(url, { timeout: 5000 }, (ytRes) => {
         if (ytRes.statusCode !== 200) {
             res.status(ytRes.statusCode).send("Failed to fetch image");
             return;
@@ -3914,7 +3960,9 @@ app.get("/img/:videoId", (req, res) => {
 
     }).on("error", (err) => {
         console.error("Image proxy error:", err);
-        res.status(500).send("Proxy error");
+        if (!res.headersSent) res.status(500).send("Proxy error");
+    }).on("timeout", () => {
+        upstreamReq.destroy(new Error("image timeout"));
     });
 });
 
@@ -3934,9 +3982,13 @@ app.get("/abyss.png", (req, res) => {
 
 app.get('/get-other/:videoId', async (req, res) => {
     const { videoId } = req.params;
-    
-    const apiOrder = shuffleArray(Object.keys(apiHandlers));
-    
+
+    // 取得元は streamLocalHandlers を使う（以前は未定義の apiHandlers / shuffleArray を
+    // 参照しており、呼ぶたびに ReferenceError で 500 になっていた）。
+    // 応答の形式（streamUrls の整理や audioUrl の補正）は従来どおり維持する。
+    const apiHandlers = streamLocalHandlers;
+    const apiOrder = shuffle(Object.keys(apiHandlers));
+
     let result = null;
     let errors = [];
 
@@ -3946,7 +3998,7 @@ app.get('/get-other/:videoId', async (req, res) => {
             result = await apiHandlers[apiName](videoId);
             if (result) {
                 result.provider = apiName;
-                break; 
+                break;
             }
         } catch (error) {
             console.error(`❌ ${apiName} failed: ${error.message}`);
@@ -4005,8 +4057,17 @@ app.get('/get-other/:videoId', async (req, res) => {
     }
 });
 
+const parseVersion = (value) => {
+    // version.json は現在 { "min-wlyt-plus": "1.0.1", "min-tube-pro": "1.4.8" } 形式。
+    // 旧形式の { "version": "1.4.8" } も受け付けられるよう両方を見る。
+    const raw = typeof value === 'string'
+        ? value
+        : (value && (value.version || value['min-wlyt-plus'] || value['min-tube-pro'])) || '';
+    return String(raw || '').trim();
+};
+
 const calculateScore = (v) => {
-    const [major, minor, patch] = v.split('.').map(Number);
+    const [major, minor, patch] = String(v || '0.0.0').split('.').map((n) => Number(n) || 0);
     return (major * 1000) + (minor * 100) + (patch * 10);
 };
 
@@ -4016,7 +4077,7 @@ app.get('/check-version', async (req, res) => {
 
     try {
         const [remoteRes, localRaw] = await Promise.all([
-            fetch(remoteUrl),
+            fetchWithTimeout(remoteUrl, {}, 5000),
             fs.promises.readFile(localPath, 'utf8')
         ]);
 
@@ -4025,9 +4086,11 @@ app.get('/check-version', async (req, res) => {
         const remoteData = await remoteRes.json();
         const localData = JSON.parse(localRaw);
 
-        const latestVersion = remoteData.version;
-        const currentVersion = localData.version;
-
+        const latestVersion = parseVersion(remoteData);
+        const currentVersion = parseVersion(localData);
+        if (!latestVersion || !currentVersion) {
+            throw new Error('version field is missing');
+        }
 
         const latestScore = calculateScore(latestVersion);
         const currentScore = calculateScore(currentVersion);
@@ -4053,7 +4116,8 @@ app.get('/check-version', async (req, res) => {
 });
 
 const memoryCache = new Map();
-const CACHE_TTL = 10 * 60 * 100; 
+// 10分。以前は 10 * 60 * 100 で 60秒しかキャッシュが効かなかった（桁の書き間違い）。
+const CACHE_TTL = 10 * 60 * 1000;
 const MAX_CACHE_SIZE = 50;      
 
 
@@ -4091,7 +4155,9 @@ app.get("/short-check/:id", async (req, res) => {
 
 app.get("/api/1-search", async (req, res, next) => {
   const query = req.query.q;
-  const startPage = Number(req.query.page) || 0;
+  // ページは 0 以上の整数に丸める（負数は上流でエラーや無限ループの原因になる）。
+  const rawStart = Number(req.query.page);
+  const startPage = Number.isFinite(rawStart) && rawStart > 0 ? Math.floor(rawStart) : 0;
 
   if (!query) {
     return res.status(400).json({ error: "Query required" });
