@@ -22,7 +22,7 @@ const {
 } = require("./lib/playback-modes");
 const { YtMetadata, textOf } = require("./lib/yt-innertube");
 const { buildSearchParams, filtersFromQuery } = require("./lib/search-filters");
-const { createProxiedFetch, proxiesFromEnv, parseProxyList } = require("./lib/proxy-tunnel");
+const { createProxiedFetch, createDirectFallbackFetch, proxiesFromEnv, parseProxyList } = require("./lib/proxy-tunnel");
 const { ProxyHarvester } = require("./lib/proxy-sources");
 
 let wispServer = null;
@@ -391,14 +391,64 @@ const ytFetch = createProxiedFetch({
 // メタデータと同じプロキシプールを通す。検索(Wista)だけは ban されても使えるため
 // 直接 fetch のまま（index.js の wistaSearch を変更しない）。
 // プールを共有することで、メタデータ側で集めたプロキシをそのまま再利用する。
-const streamFetch = createProxiedFetch({
+const streamFetchPool = createProxiedFetch({
   proxies: ytProxies,
   pool: ytFetch.pool,
   fetchImpl: fetch,
   tunnelTimeout: 10000,
   rejectUnauthorized: process.env.YT_META_TLS_REJECT !== "0",
 });
-const streamResolver = new StreamResolver({ fetchImpl: streamFetch, timeout: 4000, deadline: 6000 });
+// プロキシが死んでいても direct が通る環境では、同じリクエストを直接接続で再試行する。
+const streamFetch = createDirectFallbackFetch(streamFetchPool, { directFetchImpl: fetch });
+
+// 取得した direct URL が本当に再生可能か（403 の stale URL でないか）を Range で検証する。
+// Min-Tube API が返す googlevideo URL は生成元の IP に紐づき、こちらから 403 になることがある。
+async function probeStreamUrl(url, signal) {
+  if (!isDirectStreamUrl(url)) return false;
+  if (signal && signal.aborted) return false;
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(signal && signal.reason);
+  if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), 3000);
+  try {
+    const res = await streamFetch(url, {
+      method: 'GET',
+      headers: {
+        Range: 'bytes=0-1023',
+        'User-Agent': userAgents[0],
+      },
+      signal: controller.signal,
+    });
+    if (!res || !res.ok) return false;
+    const type = String(res.headers.get('content-type') || '').toLowerCase();
+    if (type && !/^(video|audio)\//.test(type) && !type.includes('octet-stream')) return false;
+    try {
+      if (res.body && typeof res.body.destroy === 'function') res.body.destroy();
+    } catch (e) { /* 検証用の先頭だけ読めれば十分 */ }
+    return true;
+  } catch (e) {
+    return false;
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function validateStreamData(data, signal) {
+  if (!data || !isDirectStreamUrl(data.stream_url)) return false;
+  const checks = [probeStreamUrl(data.stream_url, signal)];
+  if (data.separateAudio && data.audioUrl) {
+    checks.push(probeStreamUrl(data.audioUrl, signal));
+  }
+  return (await Promise.all(checks)).every(Boolean);
+}
+
+const streamResolver = new StreamResolver({
+  fetchImpl: streamFetch,
+  timeout: 5000,
+  deadline: 12000,
+  validateStream: validateStreamData,
+});
 
 // 取得元ごとの本体。HTTPルートと StreamResolver のローカル取得元の両方から使う。
 // signal は呼び出し側（レースの勝者決定 or クライアント切断）から渡す。
@@ -588,7 +638,7 @@ async function resolveGooglevideoPlayback(videoId) {
 async function resolveDlProPlayback(videoId) {
   try {
     const url = await streamResolver.getLateUrl(videoId);
-    if (isDirectStreamUrl(url)) return { url: String(url).trim() };
+    if (isDirectStreamUrl(url) && await probeStreamUrl(url)) return { url: String(url).trim() };
   } catch (e) {
     // IP BAN 環境では getlate.dev が 403 を返すことがあるため下へ落とす
   }
@@ -2240,13 +2290,59 @@ const renderedMode = playerState.mode;
     // 初期描画モード（常に googlevideo = 解決済み direct stream URL）。
     // 保存済み playbackMode はメニューを選んだ時だけ適用し、読み込み直後は差し替えない。
     const RENDERED_MODE = ${jsString(renderedMode)};
+    const PAGE_VIDEO_ID = ${jsString(videoId)};
+
+    // 初期解決が一時的に失敗してプレースホルダになっても、ページ側で再取得して再生を復旧する。
+    async function recoverInitialPlayer() {
+        const current = document.getElementById('mainPlayer');
+        if (!current || current.tagName === 'VIDEO') return;
+        const wrapper = document.getElementById('playerWrapper');
+        if (!wrapper) return;
+        if (!current.dataset.retryBound) {
+            current.dataset.retryBound = '1';
+            current.style.cursor = 'pointer';
+            current.addEventListener('click', () => { recoverInitialPlayer(); });
+        }
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+            try {
+                const res = await fetch('/api/playback/googlevideo/' + encodeURIComponent(PAGE_VIDEO_ID), { cache: 'no-store' });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                const option = await res.json();
+                if (!option || !option.url || option.type !== 'video') throw new Error('no direct url');
+                const video = document.createElement('video');
+                video.id = 'mainPlayer';
+                video.controls = true;
+                video.autoplay = true;
+                video.playsInline = true;
+                video.preload = 'auto';
+                video.poster = 'https://i.ytimg.com/vi/' + encodeURIComponent(PAGE_VIDEO_ID) + '/maxresdefault.jpg';
+                video.style.cssText = 'width:100%; height:100%; position:relative; z-index:10; background:#000;';
+                const source = document.createElement('source');
+                source.src = option.url;
+                source.type = 'video/mp4';
+                video.appendChild(source);
+                if (option.separateAudio && option.audioUrl) video.dataset.audioSrc = option.audioUrl;
+                wrapper.replaceChildren(video);
+                if (option.separateAudio && option.audioUrl) attachSeparateAudio(video);
+                video.load();
+                video.play().catch(() => {});
+                return;
+            } catch (e) {
+                await new Promise((resolve) => setTimeout(resolve, 1000));
+            }
+        }
+    }
 
     // window.onload は全リソース（画像・フォント）の完了を待ってしまうため使わない。
     // DOMContentLoaded ならHTML解析直後に動き出し、プレイヤーは既にバッファリング済み。
     document.addEventListener('DOMContentLoaded', () => {
         markActiveServerOption(RENDERED_MODE);
         const initialVideo = document.getElementById('mainPlayer');
-        if (initialVideo) attachSeparateAudio(initialVideo);
+        if (initialVideo && initialVideo.tagName === 'VIDEO') {
+            attachSeparateAudio(initialVideo);
+        } else {
+            recoverInitialPlayer();
+        }
         loadRecommendations();
 
         const commentsSection = document.getElementById('commentsSection');

@@ -41,7 +41,14 @@
   - 映像と音声が別トラックの場合は `separateAudio` と `audioUrl` を返し、クライアント側で `<video>` と音声を同期再生する。
   - 実確認例（2026-12-15）: Invidious は映像・音声とも `*.googlevideo.com` で HTTP 206、Piped は `piped-proxy.ducks.party` / `pipedproxy.treffler.cloud` から MP4 を取得できた。
 
-4. **既存の性質（維持）**
+4. **URL 検証と復旧**
+   - `StreamResolver` は候補 URL を採用する前に `probeStreamUrl()` で `Range: bytes=0-1023` を送り、2xx かつ `video/*` / `audio/*` 系の応答であることを確認する。Min-Tube API が返す URL が生成元 IP に紐づいて 403 になるケースを除外するため。
+   - 映像と音声が別トラックの場合は両方を並列検証する。検証で落ちた取得元は失敗扱いになり、次の取得元へ進む。
+   - 全体締切は 12000ms、取得元タイムアウトは 5000ms。
+   - `streamFetch` は死んだプロキシで失敗した場合、同じリクエストを direct 接続で1回再試行する（`createDirectFallbackFetch`）。
+   - 初期描画が一時的に失敗してプレースホルダになった場合、クライアントが `/api/playback/googlevideo/:id` を再取得して `<video>` を差し込む。
+
+5. **既存の性質（維持）**
    - ティア（PRIMARY / INVIDIOUS / SECONDARY / EMBED）、600ms ヘッジ、Rapid の即時フォールバック、敗者の中断、single-flight、TTL キャッシュは維持する。
    - `http:` の Min-Tube API 一覧は `http.Agent` を使う（`https.Agent` を渡すと node-fetch が即失敗していた）。
 

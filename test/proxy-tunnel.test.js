@@ -18,6 +18,7 @@ const {
   connectThroughProxy,
   ProxyPool,
   createProxiedFetch,
+  createDirectFallbackFetch,
   proxiesFromEnv,
 } = require('../lib/proxy-tunnel');
 const { YtMetadata } = require('../lib/yt-innertube');
@@ -348,4 +349,42 @@ test('http の取得元には http エージェントを使う（https エージ
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('プロキシ失敗時は direct fetch にフォールバックする', async () => {
+  const directCalls = [];
+  const primary = async () => { throw new Error('proxy dead'); };
+  primary.pool = { direct: false };
+  const fallback = createDirectFallbackFetch(primary, {
+    directFetchImpl: async (url, init) => {
+      directCalls.push({ url, init });
+      return { ok: true, status: 200, text: async () => 'direct' };
+    },
+  });
+
+  const res = await fallback('https://stream.example/video', { headers: { Accept: '*/*' } });
+  assert.strictEqual(res.status, 200);
+  assert.strictEqual(await res.text(), 'direct');
+  assert.strictEqual(directCalls.length, 1);
+  assert.strictEqual(directCalls[0].url, 'https://stream.example/video');
+  assert.strictEqual(directCalls[0].init.agent, undefined, 'direct 再試行にはプロキシ agent を渡さない');
+});
+
+test('レース中断と direct pool では再試行しない', async () => {
+  let directCalls = 0;
+  const directFetchImpl = async () => { directCalls += 1; return { ok: true, status: 200 }; };
+
+  const intentionalPrimary = async () => { throw new Error('aborted'); };
+  intentionalPrimary.pool = { direct: false };
+  const intentional = createDirectFallbackFetch(intentionalPrimary, { directFetchImpl });
+  const signal = new AbortController().signal;
+  signal.streamRaceCancel = true;
+  await assert.rejects(intentional('https://stream.example/a', { signal }), /aborted/);
+  assert.strictEqual(directCalls, 0, '意図的なレース中断では direct 再試行しない');
+
+  const directPrimary = async () => { throw new Error('direct failed'); };
+  directPrimary.pool = { direct: true };
+  const alreadyDirect = createDirectFallbackFetch(directPrimary, { directFetchImpl });
+  await assert.rejects(alreadyDirect('https://stream.example/b'), /direct failed/);
+  assert.strictEqual(directCalls, 0, 'すでに direct 接続なら再試行しない');
 });

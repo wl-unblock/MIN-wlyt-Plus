@@ -334,6 +334,24 @@ test('旧実装より速い（最速取得元が失敗するケース）', async
   assert.ok(newMs < oldResult.ms, `新実装(${newMs}ms)は旧実装(${oldResult.ms}ms)より速いべき`);
 });
 
+test('検証で弾かれた stale な URL は採用せず、次の取得元へ進む', async () => {
+  const fetchImpl = makeFetch();
+  const seen = [];
+  const resolver = new StreamResolver({
+    fetchImpl,
+    deadline: 6000,
+    validateStream: async (data) => {
+      seen.push(data.stream_url);
+      return data.stream_url.includes(':slow');
+    },
+  });
+  const result = await resolver.resolve('stale000001', { apiList: API_LIST, baseUrl: BASE });
+
+  assert.ok(result, '有効な取得元が見つかる');
+  assert.match(result.data.stream_url, /:slow$/, '403 になる fast / sia を飛ばして slow を採用');
+  assert.ok(seen.length >= 2, '複数候補が検証される');
+});
+
 test('全部失敗したときは null を返し、呼び出し側のフォールバックに任せる', async () => {
   const resolver = new StreamResolver({
     fetchImpl: makeFetch({ fail: new Set(['min-tube:fast', 'min-tube:slow', 'sia-dl', 'rapid', 'ai-fetch']) }),

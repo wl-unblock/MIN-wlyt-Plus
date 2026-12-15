@@ -216,6 +216,9 @@ test('再生モードは共通モジュールと JSON API に集約されてい�
     /getLateUrl\(videoId\)[\s\S]{0,220}resolveGooglevideoPlayback\(videoId\)/,
     'getlate.dev 失敗時に StreamResolver の direct URL へ落ちる'
   );
+  assert.match(root, /async function probeStreamUrl/, '取得 URL を実際に Range で検証する');
+  assert.match(root, /validateStream: validateStreamData/, '検証を通った URL だけを採用する');
+  assert.match(root, /createDirectFallbackFetch\(streamFetchPool/, '死んだプロキシでは direct 接続へ落ちる');
 });
 
 test('service worker only precaches valid app-shell paths', () => {

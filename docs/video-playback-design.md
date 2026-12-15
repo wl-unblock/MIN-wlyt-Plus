@@ -9,7 +9,7 @@
 | レイヤ | ファイル | 役割 |
 |---|---|---|
 | 共通ロジック | `lib/playback-modes.js` | 各方式の URL 生成、edu パラメータ取得、Youtube-Pro の最適選択。自己 HTTP は呼ばない。 |
-| ストリーム解決 | `lib/stream-resolver.js` | Min-Tube API / sia-dl / Invidious / Rapid / ai-fetch をレースして direct URL を返す。 |
+| ストリーム解決 | `lib/stream-resolver.js` | Min-Tube API / sia-dl / Invidious / Piped / Rapid / ai-fetch をレースし、URL 検証を通った direct URL を返す。 |
 | 登録・ルート | `index.js` | `/api/playback/:mode/:videoId` と互換ルートを登録。リクエストから base URL を作り、共通ロジックへ渡す。 |
 | クライアント | `/video/:id` のインライン JS | 共通 API の `{ url, type }` を受け取り、`type=video` なら `<video>`、`type=iframe` なら `<iframe>` を描画。 |
 | Wisp | `server.on('upgrade')` + `/proxy/embed.html` | Elixir-Network の土台。既存の `/wisp` をそのまま利用する。 |
@@ -30,9 +30,10 @@
 
 ### 1. 初期表示
 
-1. `/video/:id` が `StreamResolver.resolve()` で direct stream URL を解決する。
-2. 保存済み `playbackMode` は使わず、常に `<video src="...">` をサーバー側で描画する。
-3. メニュー選択後の切替だけが共通再生 API を呼ぶ。
+1. `/video/:id` が `StreamResolver.resolve()` で direct stream URL を解決する。候補 URL は Range リクエストで実際に再生可能か検証してから採用する。
+2. 保存済み `playbackMode` は使わず、常に `<video src="...">` をサーバー側で描画する。別音声トラックがあれば `data-audio-src` を付けて同期再生する。
+3. 初期解決が一時的に失敗してプレースホルダになった場合、クライアントが `/api/playback/googlevideo/:id` を再取得して `<video>` を差し込む。
+4. メニュー選択後の切替だけが共通再生 API を呼ぶ。
 
 ### 2. メニュー切替
 

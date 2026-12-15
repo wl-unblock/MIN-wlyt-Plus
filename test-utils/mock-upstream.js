@@ -22,8 +22,8 @@ const LATENCY = {
 };
 
 const VIDEO = (id, tag) => ({
-  stream_url: `https://rr1---sn-mock.googlevideo.com/videoplayback?id=${id}&src=${tag}`,
-  highstreamUrl: `https://rr1---sn-mock.googlevideo.com/videoplayback?id=${id}&src=${tag}&itag=137`,
+  stream_url: `http://127.0.0.1:${PORT}/mock-stream/${id}?src=${tag}`,
+  highstreamUrl: `http://127.0.0.1:${PORT}/mock-stream/${id}?src=${tag}&itag=137`,
   audioUrl: '',
   videoId: id,
   channelId: 'UCmock',
@@ -58,6 +58,11 @@ const server = http.createServer((req, res) => {
   }
   if (path.startsWith('/slow/api/comments/')) {
     return delay(LATENCY.comments + 1500, { commentCount: 2, comments: [{ author: 'a', content: 'b' }] });
+  }
+  if (path.startsWith('/mock-stream/')) {
+    res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': '4' });
+    res.end(Buffer.from('mock'));
+    return;
   }
   res.writeHead(404);
   res.end('{}');

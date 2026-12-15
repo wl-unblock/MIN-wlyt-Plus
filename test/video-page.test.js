@@ -129,7 +129,7 @@ test('動画ページは no-store で返り、Service Worker にキャッシュ�
 
 test('プレイヤーはサーバー側で描画済み（追加fetch・window.onload待ちがない）', async () => {
   const html = await (await get(`/video/${VIDEO_ID}`)).text();
-  assert.match(html, /<video id="mainPlayer"[^>]*><source src="https:\/\/rr1---sn-mock/, 'video 要素に src が直接入っている');
+  assert.match(html, /<video id="mainPlayer"[^>]*><source src="http:\/\/127\.0\.0\.1:4310\/mock-stream\//, 'video 要素に src が直接入っている');
   assert.doesNotMatch(html, /class="spinner"><\/div><\/div>\s*\n\s*<\/div>\s*\n\s*<div id="videoLoadingOverlay"/, 'プレースホルダのままになっていない');
 });
 
@@ -141,7 +141,7 @@ test('保存済み playbackMode があっても初期再生は direct stream URL
 
   // 手動切り替え用の changeServer() 内にも iframe 生成文字列は残るため、
   // 初期マークアップ（playerWrapper の直下）を直接確認する。
-  assert.match(html, /<div id="playerWrapper"[^>]*>\s*<video id="mainPlayer"[^>]*><source src="https:\/\/rr1---sn-mock/, '初期描画は direct URL の video 要素');
+  assert.match(html, /<div id="playerWrapper"[^>]*>\s*<video id="mainPlayer"[^>]*><source src="http:\/\/127\.0\.0\.1:4310\/mock-stream\//, '初期描画は direct URL の video 要素');
   assert.doesNotMatch(html, /localStorage\.getItem\('playbackMode'\)/, '読み込み時に保存モードを復元しない');
   assert.doesNotMatch(html, /changeServer\(savedMode/, '保存モードによる自動 changeServer を残さない');
 });
