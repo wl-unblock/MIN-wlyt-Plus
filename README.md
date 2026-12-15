@@ -76,26 +76,6 @@ CG / YouTube web app.
 
 ---
 
-## リリース手順
-
-1. バージョン記載箇所を揃える: `package.json`、`package-lock.json`（`version` と `packages[""] .version`）、`public/raw/version.json` の `min-wlyt-plus`、README の現行バージョンと更新履歴。
-2. `npm test` がすべて成功することを確認する。
-3. 変更をコミットして `main` に push する。続けてアノテーション付きタグ `v1.1.0` を作成して push する（`.workbuddy-ai/` など作業用フォルダは含めない）。
-
-```bash
-git add -A
-git commit -m "chore(release): v1.1.0"
-git tag -a v1.1.0 -m "v1.1.0"
-git push origin main
-git push origin v1.1.0
-```
-
-4. 自動デプロイ完了後、`/healthz` の `commit` がタグのコミットと一致することを確認する。`/version` が `{"min-wlyt-plus":"1.1.0", ...}` を返すことも確認する。
-
-既存タグは `1.0` / `1.05` / `1.08` / `1.4.9` 形式ですが、v1.1.0 以降は `v` 付き（`v1.1.0`）を推奨します。
-
----
-
 ## 必要要件
 
 - **Node.js** (推奨: 24.x LTS)
